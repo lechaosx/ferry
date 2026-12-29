@@ -12,6 +12,7 @@ arrive on the other.
 
 - Minimal, very responsive, native GNOME look.
 - PCs find each other without setup beyond opening the app or plugging in a cable.
+- It is always clear where the files are on each PC.
 - Files transfer as soon as they are added, only between PCs whose users paired them, and either side can
   cancel.
 - A dropped link pauses a copy, which continues after reconnecting while both apps stay open.
@@ -45,16 +46,20 @@ the links or resume.
 
 ## What the user sees
 
-    ┌ Ferry ──────────────────────────┐   ┌ thinkpad · Ethernet ▾ ───────────────┐
-    │ Nearby                          │   │          Drop files here             │
-    │  thinkpad     Ethernet          │   │          or  Add files ▾             │
-    │  desktop      Wi-Fi             │   │                                      │
-    │                                 │   │ ↓ photos/      2.1 GB  ▓▓▓░ 64 %   ✕ │
-    │                                 │   │ ↑ slides.odp   12 MB   Sent          │
-    │                                 │   │ ↓ report.pdf   340 KB  Show in Files │
-    │                                 │   │                                      │
-    │                                 │   │ Received files go to    Downloads ▾  │
-    └─────────────────────────────────┘   └──────────────────────────────────────┘
+    ┌ desktop ─────────────────────────────┐   ┌ thinkpad ────────────────────────────┐
+    │ Connected to thinkpad · Ethernet ▾   │   │ Connected to desktop · Ethernet ▾    │
+    │                                      │   │                                      │
+    │  photos              2.1 GB          │   │  photos              2.1 GB          │
+    │  ~/Pictures/photos   ▓▓▓░ 64 %    ✕  │   │  ~/Downloads/photos  ▓▓▓░ 64 %    ✕  │
+    │                                      │   │                                      │
+    │  report.pdf          340 KB  ✓       │   │  report.pdf          340 KB  ✓       │
+    │  ~/Downloads/report.pdf          📂  │   │  ~/Work/report.pdf               📂  │
+    │                                      │   │                                      │
+    │  Drop files here or  Add files ▾     │   │  Drop files here or  Add files ▾     │
+    │  Received files go to  ~/Downloads ▾ │   │  Received files go to  ~/Downloads ▾ │
+    └──────────────────────────────────────┘   └──────────────────────────────────────┘
+
+Before connecting, the window lists the PCs nearby.
 
 1. Each PC appears once, with its best link. The user can prefer another link; if that one is lost,
    Ferry uses any other link already up and moves back when it returns **(call)**.
@@ -62,13 +67,18 @@ the links or resume.
    remembered after the app closes **(call)**.
 3. "Add files" opens a file picker, with a second menu item for folders because the picker cannot offer
    both at once. Dropping or pasting into the window is a shortcut for it.
-4. Every added file or folder is one transfer and starts at once; several are sent in the order they were
-   added **(call)**. Both PCs can send at the same time. Both see progress and can cancel.
-5. Received files go to Downloads until the user picks another folder, which applies to transfers that
-   start later **(call)**. A received entry offers "Show in Files".
-6. "Open With" in the file manager sends a file to the connected PC. Without a connection, the files wait
+4. Both PCs show one shared list. An added file or folder appears on both at once, and copying starts;
+   several are copied in the order they were added **(call)**. Both PCs can add at the same time, see the
+   same progress and can cancel. When it is complete, the entry looks the same on both.
+5. Every entry shows its path on this PC and opens it in Files. On the adding PC that is the original; on
+   the other it is the received copy, whose path is shown from the start.
+6. The window always names the folder that receives files. It is Downloads until the user picks another,
+   which applies to entries added later **(call)**.
+7. Entries are independent copies: later edits and deletions stay on the PC where they happen, so the
+   window says "copy", never "sync" **(call)**.
+8. "Open With" in the file manager sends a file to the connected PC. Without a connection, the files wait
    in the window until a PC is connected **(call)**.
-7. Closing the app asks first while a transfer is running **(call)**.
+9. Closing the app asks first while a transfer is running **(call)**.
 
 ## Receiving
 
