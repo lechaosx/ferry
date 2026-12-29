@@ -47,17 +47,15 @@ the links or resume.
 ## What the user sees
 
     ┌ thinkpad · Ethernet ▾ ───────────────────┐
-    │            Drop files here               │
-    │            or  Add files ▾               │
+    │ Received              in ~/Downloads ▾   │
+    │  photos        2.1 GB   ▓▓▓░ 64 %    ✕   │
+    │  report.pdf    340 KB   Show in Files    │
     │                                          │
-    │ ↓ photos        2.1 GB   ▓▓▓░ 64 %    ✕  │
-    │   to ~/Downloads/photos                  │
-    │ ↑ slides.odp    12 MB    Sent            │
-    │   from ~/Work/slides.odp                 │
-    │ ↓ report.pdf    340 KB   Show in Files   │
-    │   to ~/Downloads/report.pdf              │
+    │ Sent                       Add files ▾   │
+    │  slides.odp    12 MB    ✓                │
+    │  ~/Work/slides.odp                       │
     │                                          │
-    │ Received files go to       ~/Downloads ▾ │
+    │        Drop files anywhere to send       │
     └──────────────────────────────────────────┘
 
 Before connecting, the window lists the PCs nearby.
@@ -71,10 +69,11 @@ Before connecting, the window lists the PCs nearby.
 4. Every added file or folder is one transfer and starts at once; several are sent in the order they were
    added **(call)**. Both PCs can send at the same time. Both list every transfer, see the same progress
    and can cancel. "Sent" appears once the other PC has the complete file.
-5. Every entry shows its path on this PC: where a sent file is, or where a received one goes, from the
-   moment it appears. A received entry offers "Show in Files".
-6. The window always names the folder that receives files. It is Downloads until the user picks another,
-   which applies to transfers that start later **(call)**.
+5. Received and sent files are listed in separate sections **(call)**. The heading of "Received" names the
+   folder files go to, before anything arrives. It is Downloads until the user picks another, which
+   applies to transfers that start later **(call)**.
+6. A received entry offers "Show in Files", and shows its path if it went to another folder than the
+   heading names or got another name. A sent entry shows the path of the original.
 7. "Open With" in the file manager sends a file to the connected PC. Without a connection, the files wait
    in the window until a PC is connected **(call)**.
 8. Closing the app asks first while a transfer is running **(call)**.
