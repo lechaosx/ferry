@@ -5,15 +5,18 @@ Working name. Items marked **(call)** were proposed by Claude, not requested by 
 ## Why
 
 Moving files between two PCs today means carrying a USB stick, which is annoying. Ferry replaces it:
-open the app on both PCs, connect over whatever link is available, drag files in on one side and out
-on the other.
+open the app on both PCs, connect over whatever link is available, add files on one side and they
+arrive on the other.
 
 ## Goals
 
 - Minimal, very responsive, native GNOME look.
 - PCs find each other without setup beyond opening the app or plugging in a cable.
-- Nothing is transferred until the receiving side selects it, so a sender cannot flood a receiver.
+- Files transfer as soon as they are added, only between PCs whose users paired them, and either side can
+  cancel.
 - A dropped link pauses a copy, which continues after reconnecting while both apps stay open.
+- As fast as possible, both for big files and for many small ones: the time to copy a folder must not
+  grow with a network round trip per file.
 - Networks Ferry creates are never stored and disappear when it exits or crashes.
 - Reuse existing technology; write only what is missing.
 
@@ -26,57 +29,55 @@ on the other.
 
 ## Approaches
 
-1. **Transfer when added.** Files copy to the receiver immediately and are dragged out once complete.
-   Lets the sender flood the receiver. Rejected by the user.
-2. **Stream while the file manager copies.** Chosen by the user. A virtual folder serves bytes as they
-   arrive, straight into the final file. Needs no temporary space, and the file manager shows real
-   progress. A copy abandoned midway leaves an incomplete file, possibly over an existing one; the user
-   accepts that risk and drags again or deletes the file.
-3. **Download on selection, then hand over a complete file.** Never leaves an incomplete file, but
-   needs temporary space and a second copy, and the file manager looks stuck. Rejected by the user.
+1. **Transfer when added.** Chosen by the user. Files land in an ordinary folder on the other PC. Pairing,
+   cancelling and a check for free space protect the receiver from being flooded.
+2. **The receiver selects what to save.** Full control, at the price of a step for every transfer. Chosen
+   first, then dropped by the user.
+3. **Drag out.** Dropped by the user after trials. GTK never tells an application where a drop landed, so
+   the file manager has to read the files from a virtual folder. While it waits for the network the PC
+   cannot sleep, an abandoned copy leaves an incomplete file, and it copies files one at a time.
+4. **A shared folder.** A virtual one has the problems of drag-out. A real one that is watched for new
+   files needs a second copy on the sending PC and raises the questions of a sync tool, such as what
+   deleting a file means.
 
 Extending an existing app was considered. Flying Carpet, Warp, Packet and LocalSend each miss most of
-the links, resume, or drag-out. rsync cannot serve the reads of a virtual folder.
+the links or resume.
 
 ## What the user sees
 
-    ┌ Ferry ──────────────────────────┐   ┌ thinkpad · Ethernet ▾ ──────────┐
-    │ Nearby                          │   │ From thinkpad                   │
-    │  thinkpad     Ethernet          │   │  photos/        2.1 GB          │
-    │  desktop      Wi-Fi             │   │  report.pdf     ▓▓▓▓░░ 64 %  ✕  │
-    │                                 │   │ From this PC                    │
-    │                                 │   │  notes.txt                      │
-    └─────────────────────────────────┘   └─────────────────────────────────┘
+    ┌ Ferry ──────────────────────────┐   ┌ thinkpad · Ethernet ▾ ───────────────┐
+    │ Nearby                          │   │          Drop files here             │
+    │  thinkpad     Ethernet          │   │          or  Add files ▾             │
+    │  desktop      Wi-Fi             │   │                                      │
+    │                                 │   │ ↓ photos/      2.1 GB  ▓▓▓░ 64 %   ✕ │
+    │                                 │   │ ↑ slides.odp   12 MB   Sent          │
+    │                                 │   │ ↓ report.pdf   340 KB  Show in Files │
+    │                                 │   │                                      │
+    │                                 │   │ Received files go to    Downloads ▾  │
+    └─────────────────────────────────┘   └──────────────────────────────────────┘
 
 1. Each PC appears once, with its best link. The user can prefer another link; if that one is lost,
    Ferry uses any other link already up and moves back when it returns **(call)**.
 2. Selecting a PC shows the same six-digit code on both screens; both users confirm. Nothing is
    remembered after the app closes **(call)**.
-3. Files and folders dropped into the window appear on both sides at once. Only names, sizes and
-   attributes are sent. The adding side can remove an entry. Two different entries with the same name
-   are numbered; adding the same path again replaces its entry **(call)**.
-4. Dragging an entry into the file manager downloads it. Ferry also shows progress and can cancel.
-5. "Save to…" does the same without dragging. Copy and paste work in both directions **(call)**.
-6. Closing the app asks first while a copy is running **(call)**.
+3. "Add files" opens a file picker, with a second menu item for folders because the picker cannot offer
+   both at once. Dropping or pasting into the window is a shortcut for it.
+4. Every added file or folder is one transfer and starts at once; several are sent in the order they were
+   added **(call)**. Both PCs can send at the same time. Both see progress and can cancel.
+5. Received files go to Downloads until the user picks another folder, which applies to transfers that
+   start later **(call)**. A received entry offers "Show in Files".
+6. "Open With" in the file manager sends a file to the connected PC. Without a connection, the files wait
+   in the window until a PC is connected **(call)**.
+7. Closing the app asks first while a transfer is running **(call)**.
 
-## Dragging out
+## Receiving
 
-GTK does not tell the source application where a drop landed, and Nautilus accepts only files that
-have a path. Ferry therefore exposes entries through a private read-only FUSE mount in
-`$XDG_RUNTIME_DIR`:
-
-- Listing and `stat` answer from metadata without downloading.
-- `read` fetches from the peer, reading ahead, and waits while the link is down.
-- Reads take effect only after a drop or an explicit copy. Before that they wait, and fail if the drag
-  is cancelled, so hovering or indexing never starts a download **(call)**.
-- Only copying is offered, never moving.
-
-"Save to…" knows its target, so it checks for free space, downloads to `<name>.ferry-part` there and
-renames it when complete. Cancelling or failing deletes the partial file **(call)**.
-
-**Known limits.** A drag-out that is cancelled, or whose app closes or crashes, leaves an incomplete
-file under its real name, and a file it was overwriting is lost. While the link is down, the file
-manager's Cancel does not react; Ferry's does. A crash during "Save to…" leaves the `.ferry-part` file.
+- A transfer that does not fit on the receiving disk is refused before it starts, on both screens.
+- Ferry writes to `<name>.ferry-part` in the receiving folder and renames it when complete. An existing
+  file is never replaced; the new one becomes `name (2)` **(call)**.
+- Cancelling or failing deletes the partial file or folder **(call)**. A crash leaves it behind, clearly
+  named.
+- A folder arrives as a continuous stream of files, without waiting for a reply per file.
 
 ## Interruptions
 
@@ -84,10 +85,10 @@ manager's Cancel does not react; Ferry's does. A crash during "Save to…" leave
 |---|---|
 | Loss or noise | Handled by the transport |
 | Link disappears | Continue over another link already up, from the last received byte |
-| No link left, or the peer crashed | Show "Reconnecting" and keep the copy waiting until the link returns or the user cancels **(call)** |
-| Link returns while both apps still run | Reconnect without a new code and continue |
-| User cancels, or the peer closes the app | Waiting reads fail and the copy ends |
-| Source file changed or deleted since it was added | That file fails with an explanation; adding it again offers the new version |
+| No link left, or the peer crashed | Show "Reconnecting" and wait until the link returns or the user cancels **(call)** |
+| Link returns, or a PC wakes from sleep, while both apps still run | Reconnect without a new code and continue |
+| User cancels, or the peer closes the app | The copy ends and its partial data is deleted |
+| Source file changes or disappears before it was copied completely | That file is reported on both sides; the rest of a folder continues |
 
 ## Links
 
@@ -115,14 +116,13 @@ Ordinary USB ports cannot connect two PCs with a plain cable; USB means Thunderb
 ## How it is built
 
 - Rust, GTK4, libadwaita. The UI thread does no file or network I/O.
-- **Avahi** for discovery on every network interface. Ferry passes the addresses it finds to iroh,
-  whose own discovery omits a cable's link-local address while Wi-Fi is connected. Avahi and Bluetooth
-  announce the same random per-start identifier, so each PC is listed once.
-- **iroh** for encrypted QUIC connections and switching links, with relays and its own discovery
-  disabled. If it falls short in the first proof, use quinn. Files are read by offset over this
-  connection, so resuming means asking again from the last offset.
+- **Avahi** for discovery on every network interface, including a cable's link-local address. Avahi and
+  Bluetooth announce the same random per-start identifier, so each PC is listed once.
+- An established encrypted connection, QUIC with **quinn** or **TLS over TCP**, whichever measures faster.
+  When it is lost, Ferry redials all known addresses of the peer and continues from the last received byte.
 - A new identity key on every start. The pairing code must resist an attacker who searches for
-  matching keys, so nonces are committed before they are revealed.
+  matching keys, so nonces are committed before they are revealed. Every connection is refused unless the
+  peer proves the key that was paired.
 - Names from the peer are untrusted: path separators, `..` and duplicates within a folder are rejected.
 - Modification time and the executable bit are preserved. Symlinks and special files are skipped, and
   the user is told how many **(call)**.
@@ -132,10 +132,10 @@ Ordinary USB ports cannot connect two PCs with a plain cable; USB means Thunderb
 ## Verification
 
 - **NixOS VM tests with two machines:** discovery, pairing, transfer under packet loss, link removal
-  and return, permanent loss, peer crash, a direct cable with and without another network, and removal of temporary profiles after `kill -9`.
-- **On a real GNOME desktop:** dragging into Nautilus, including a long stall, cancel, overwrite, and
-  suspending while a read waits.
+  and return, permanent loss, peer crash, a direct cable with and
+  without another network, and removal of temporary profiles after `kill -9`.
+- **Speed:** one big file, thousands of small files and a mix, against a local copy of the same data.
+- **On a real GNOME desktop:** adding files with the picker, and from Nautilus by dragging and pasting.
 - **On two real PCs:** Bluetooth, Wi-Fi Direct, Thunderbolt. Untested until a second PC is available.
 
-The build starts by proving the riskiest assumptions: a waiting `read` in real Nautilus, and iroh moving between a regular network and a link-local cable. Bluetooth and Wi-Fi Direct are
-built last, so the rest is usable without them.
+Bluetooth and Wi-Fi Direct are built last, so the rest is usable without them.
