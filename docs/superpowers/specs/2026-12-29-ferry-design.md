@@ -46,18 +46,19 @@ the links or resume.
 
 ## What the user sees
 
-    ┌ desktop ─────────────────────────────┐   ┌ thinkpad ────────────────────────────┐
-    │ Connected to thinkpad · Ethernet ▾   │   │ Connected to desktop · Ethernet ▾    │
-    │                                      │   │                                      │
-    │  photos              2.1 GB          │   │  photos              2.1 GB          │
-    │  ~/Pictures/photos   ▓▓▓░ 64 %    ✕  │   │  ~/Downloads/photos  ▓▓▓░ 64 %    ✕  │
-    │                                      │   │                                      │
-    │  report.pdf          340 KB  ✓       │   │  report.pdf          340 KB  ✓       │
-    │  ~/Downloads/report.pdf          📂  │   │  ~/Work/report.pdf               📂  │
-    │                                      │   │                                      │
-    │  Drop files here or  Add files ▾     │   │  Drop files here or  Add files ▾     │
-    │  Received files go to  ~/Downloads ▾ │   │  Received files go to  ~/Downloads ▾ │
-    └──────────────────────────────────────┘   └──────────────────────────────────────┘
+    ┌ thinkpad · Ethernet ▾ ───────────────────┐
+    │            Drop files here               │
+    │            or  Add files ▾               │
+    │                                          │
+    │ ↓ photos        2.1 GB   ▓▓▓░ 64 %    ✕  │
+    │   to ~/Downloads/photos                  │
+    │ ↑ slides.odp    12 MB    Sent            │
+    │   from ~/Work/slides.odp                 │
+    │ ↓ report.pdf    340 KB   Show in Files   │
+    │   to ~/Downloads/report.pdf              │
+    │                                          │
+    │ Received files go to       ~/Downloads ▾ │
+    └──────────────────────────────────────────┘
 
 Before connecting, the window lists the PCs nearby.
 
@@ -67,18 +68,16 @@ Before connecting, the window lists the PCs nearby.
    remembered after the app closes **(call)**.
 3. "Add files" opens a file picker, with a second menu item for folders because the picker cannot offer
    both at once. Dropping or pasting into the window is a shortcut for it.
-4. Both PCs show one shared list. An added file or folder appears on both at once, and copying starts;
-   several are copied in the order they were added **(call)**. Both PCs can add at the same time, see the
-   same progress and can cancel. When it is complete, the entry looks the same on both.
-5. Every entry shows its path on this PC and opens it in Files. On the adding PC that is the original; on
-   the other it is the received copy, whose path is shown from the start.
+4. Every added file or folder is one transfer and starts at once; several are sent in the order they were
+   added **(call)**. Both PCs can send at the same time. Both list every transfer, see the same progress
+   and can cancel. "Sent" appears once the other PC has the complete file.
+5. Every entry shows its path on this PC: where a sent file is, or where a received one goes, from the
+   moment it appears. A received entry offers "Show in Files".
 6. The window always names the folder that receives files. It is Downloads until the user picks another,
-   which applies to entries added later **(call)**.
-7. Entries are independent copies: later edits and deletions stay on the PC where they happen, so the
-   window says "copy", never "sync" **(call)**.
-8. "Open With" in the file manager sends a file to the connected PC. Without a connection, the files wait
+   which applies to transfers that start later **(call)**.
+7. "Open With" in the file manager sends a file to the connected PC. Without a connection, the files wait
    in the window until a PC is connected **(call)**.
-9. Closing the app asks first while a transfer is running **(call)**.
+8. Closing the app asks first while a transfer is running **(call)**.
 
 ## Receiving
 
