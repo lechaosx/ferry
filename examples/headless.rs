@@ -47,7 +47,7 @@ fn describe(event: Event) -> Value {
             json!({ "peers": peers.collect::<Vec<_>>() })
         }
         Event::DiscoveryFailed(reason) => json!({ "discovery failed": reason }),
-        Event::Code(code) => json!({ "code": code }),
+        Event::Code(_, code) => json!({ "code": code }),
         Event::Connected(peer) => json!({ "connected": peer.id.to_string() }),
         Event::Reconnecting => json!({ "reconnecting": true }),
         Event::Transfer(Transfer {
@@ -64,7 +64,9 @@ fn describe(event: Event) -> Value {
                 State::Refused(reason) => ("refused", json!(reason)),
                 State::Failed(reason) => ("failed", json!(reason)),
                 State::Cancelled => ("cancelled", json!(null)),
-                State::Done { missing, skipped } => {
+                State::Done {
+                    missing, skipped, ..
+                } => {
                     let missing: Vec<_> =
                         missing.iter().map(|path| path.to_string_lossy()).collect();
                     ("done", json!({ "missing": missing, "skipped": skipped }))

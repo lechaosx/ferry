@@ -21,7 +21,8 @@ use tokio::{
 };
 
 use crate::{
-    Command, Direction, Event, Peer, PeerId, State, Transfer,
+    Command, Direction, Event, Peer, PeerId, Reason, State, Transfer,
+    discovery::Found,
     protocol::{Message, initiate},
     session,
     transport::{Arrival, Connection, Identity, dial, listen},
@@ -70,7 +71,11 @@ pub async fn within<T>(waiting: impl Future<Output = T>) -> T {
 }
 
 /// A PC on loopback that accepts connections.
-pub async fn listening() -> (Arc<Identity>, SocketAddr, mpsc::Receiver<Arrival>) {
+pub async fn listening() -> (
+    Arc<Identity>,
+    SocketAddr,
+    mpsc::Receiver<Result<Arrival, Reason>>,
+) {
     let identity = Identity::generate();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -88,7 +93,7 @@ pub struct Pc {
     pub received: Scratch,
     commands: Option<mpsc::UnboundedSender<Command>>,
     events: mpsc::UnboundedReceiver<Event>,
-    peers: watch::Sender<Vec<Peer>>,
+    peers: watch::Sender<Found>,
     /// Ends when the PC would no longer be announced.
     pub announced: oneshot::Receiver<()>,
 }
@@ -99,12 +104,15 @@ impl Pc {
     }
 
     pub async fn receiving_into(received: Scratch) -> Self {
-        let identity = Identity::generate();
+        Self::with(Identity::generate(), received).await
+    }
+
+    pub async fn with(identity: Arc<Identity>, received: Scratch) -> Self {
         let id = identity.id;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let folder = Scratch::new();
-        let (peers, seen) = watch::channel(vec![]);
+        let (peers, seen) = watch::channel(Ok(vec![]));
         let (commands, queue) = mpsc::unbounded_channel();
         let (sender, events) = mpsc::unbounded_channel();
         let (announcing, announced) = oneshot::channel::<()>();
@@ -140,7 +148,11 @@ impl Pc {
             name: "other".into(),
             addresses: vec![address],
         };
-        self.peers.send(vec![peer]).unwrap();
+        self.peers.send(Ok(vec![peer])).unwrap();
+    }
+
+    pub fn sees_nobody(&self) {
+        self.peers.send(Ok(vec![])).unwrap();
     }
 
     pub fn command(&self, command: Command) {
@@ -167,7 +179,7 @@ impl Pc {
 
     pub async fn code(&mut self) -> u32 {
         match self.next().await {
-            Event::Code(code) => code,
+            Event::Code(_, code) => code,
             event => panic!("{event:?}"),
         }
     }
@@ -189,12 +201,10 @@ impl Pc {
     /// Waits for the end of a transfer, which must have copied everything.
     pub async fn done(&mut self, direction: Direction) -> Transfer {
         let transfer = self.ended(direction).await;
-        assert_eq!(
-            transfer.state,
-            State::Done {
-                missing: vec![],
-                skipped: 0
-            }
+        assert!(
+            matches!(&transfer.state, State::Done { missing, skipped: 0, .. } if missing.is_empty()),
+            "{:?}",
+            transfer.state
         );
         transfer
     }

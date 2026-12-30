@@ -45,7 +45,7 @@ const FILES: usize = 64;
 const AT_ONCE: usize = 16;
 const REPORT_EVERY: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TransferId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,9 +66,10 @@ pub enum State {
     Refused(String),
     Failed(String),
     Cancelled,
-    /// `missing` changed, could not be read or was refused by the file system of the receiver;
-    /// `skipped` counts symlinks and special files.
+    /// `total` is the size of everything offered in bytes. `missing` changed, could not be read or was
+    /// refused by the file system of the receiver; `skipped` counts symlinks and special files.
     Done {
+        total: u64,
         missing: Vec<OsString>,
         skipped: u64,
     },
@@ -283,6 +284,7 @@ pub async fn receive(
             report(
                 Some(path),
                 State::Done {
+                    total: manifest.total(),
                     missing: manifest.missing.iter().chain(missing).cloned().collect(),
                     skipped: manifest.skipped,
                 },
@@ -1100,6 +1102,27 @@ mod tests {
         assert_eq!(a.next().await, Event::Closed(Reason::Ended));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closed_app_can_start_again_before_the_partial_files_are_gone() {
+        let (mut a, mut b, wire) = wired().await;
+        fs::write(a.folder.join("big"), contents(1)).unwrap();
+        wire.allow(BIG / 4);
+        a.add("big");
+        wire.used_up().await;
+        let stall = Stall::of(&b.received.join("big.ferry-part")).await;
+        wire.allow(usize::MAX);
+        stall.keeps_somebody_waiting().await;
+
+        b.close();
+
+        assert!(within(&mut b.announced).await.is_err());
+        assert_eq!(b.received(), ["big.ferry-part"]);
+        drop(stall);
+        while b.next().await != Event::Closed(Reason::Ended) {}
+        assert_eq!(b.received(), [""; 0]);
+        while a.next().await != Event::Closed(Reason::Ended) {}
+    }
+
     #[tokio::test]
     async fn failed_write_leaves_nothing() {
         let (mut a, mut b, wire) = wired().await;
@@ -1187,6 +1210,7 @@ mod tests {
             let State::Done {
                 mut missing,
                 skipped: 0,
+                ..
             } = pc.ended(direction).await.state
             else {
                 panic!()
@@ -1239,6 +1263,7 @@ mod tests {
                         assert_eq!(
                             transfer.state,
                             State::Done {
+                                total: BIG as u64,
                                 missing: vec![],
                                 skipped: 0
                             }
@@ -1296,6 +1321,18 @@ mod tests {
             })
             .await;
             stall
+        }
+
+        async fn keeps_somebody_waiting(&self) {
+            use std::os::fd::AsRawFd;
+            // SAFETY: this only takes numbers.
+            let lease = || unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_GETLEASE) };
+            within(async {
+                while lease() == libc::F_RDLCK {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
         }
 
         fn lease(&self, kind: i32) -> bool {

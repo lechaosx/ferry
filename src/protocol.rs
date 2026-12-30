@@ -170,7 +170,7 @@ mod tests {
         let connection = dial(&me, them.id, &[address]).await.unwrap();
         let initiating = tokio::spawn(initiate(connection, me.id));
 
-        let arrival = arrivals.recv().await.unwrap();
+        let arrival = arrivals.recv().await.unwrap().unwrap();
         let Message::Commit(commitment) = arrival.opening else {
             panic!("{:?}", arrival.opening)
         };
@@ -204,7 +204,7 @@ mod tests {
         let mut connection = dial(&me, them.id, &[address]).await.unwrap();
         let committed = blake3::hash(&[1; 32]).into();
         connection.outbox.control(Message::Commit(committed));
-        let responder = arrivals.recv().await.unwrap().connection;
+        let responder = arrivals.recv().await.unwrap().unwrap().connection;
         let responding = tokio::spawn(respond(responder, them.id, committed));
         assert!(matches!(
             connection.incoming.recv().await,

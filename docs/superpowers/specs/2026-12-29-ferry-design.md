@@ -59,7 +59,8 @@ the links or resume.
     │        Drop files anywhere to send       │
     └──────────────────────────────────────────┘
 
-Before connecting, the window lists the PCs nearby.
+Before connecting, the window lists the PCs nearby. "Disconnect" returns there. If the other PC leaves, the
+lists stay until the user returns.
 
 1. Each PC appears once, with its best link. The user can prefer another link; if that one is lost,
    Ferry uses any other link already up and moves back when it returns **(call)**.
@@ -77,7 +78,7 @@ Before connecting, the window lists the PCs nearby.
    heading names or got another name. A sent entry shows the path of the original.
 7. "Open With" in the file manager sends a file to the connected PC. Without a connection, the files wait
    in the window until a PC is connected **(call)**.
-8. Closing the app asks first while a transfer is running **(call)**.
+8. Closing the app and disconnecting ask first while a transfer is running **(call)**.
 
 ## Receiving
 

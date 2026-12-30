@@ -1,4 +1,4 @@
-{ pairedTest }:
+{ pairedTest, ... }:
 pairedTest "asleep" { } ''
   for sleeping, awake, name in [(receiver, sender, "first"), (sender, receiver, "second")]:
       sender.succeed(f"su alice -c 'head -c 200M /dev/urandom > ~/{name}'")

@@ -41,10 +41,10 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Peers(Vec<Peer>),
-    /// Other PCs cannot be found for now, for example because Avahi is not running.
+    /// No other PC can be found until the next `Peers`, for example because Avahi is not running.
     DiscoveryFailed(String),
-    /// The code to compare; answered with `ConfirmCode`.
-    Code(u32),
+    /// The code to compare with this PC, which may have connected by itself; answered with `ConfirmCode`.
+    Code(Peer, u32),
     Connected(Peer),
     Reconnecting,
     Transfer(Transfer),
@@ -66,10 +66,13 @@ pub enum Reason {
     Declined,
     /// One of the users disconnected.
     Ended,
+    /// The two PCs have no version of the protocol in common. Also reported when such a PC tried to
+    /// connect to this one while it was idle.
+    Incompatible,
 }
 
 /// Not configurable, because firewalls have to let it through.
-const PORT: u16 = 47474;
+pub const PORT: u16 = 47474;
 
 /// Runs until the returned sender is dropped. `Closed` then shows that no transfer is left. The events
 /// end once the other PC has been told, or cannot be reached for a while. `folder` receives files until
@@ -89,9 +92,9 @@ pub fn start(
     };
     let identity = transport::Identity::generate();
     let (commands, queue) = mpsc::unbounded_channel();
-    let (sender, peers) = watch::channel(vec![]);
+    let (sender, peers) = watch::channel(Ok(vec![]));
     let mut visible = JoinSet::new();
-    let discovery = discovery::run(identity.id, PORT, sender, events.clone());
+    let discovery = discovery::run(identity.id, PORT, sender);
     visible.spawn_on(discovery, runtime.handle());
     thread::spawn(move || {
         runtime.block_on(session::run(

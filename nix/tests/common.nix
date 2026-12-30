@@ -1,10 +1,13 @@
 { pkgs, self }:
 let
-  node = {
+  installed = {
     imports = [ self.nixosModules.default ];
     programs.ferry.enable = true;
-    environment.systemPackages = [ pkgs.jq ];
     users.users.alice.isNormalUser = true;
+  };
+  headless = {
+    imports = [ installed ];
+    environment.systemPackages = [ pkgs.jq ];
     systemd.services.ferry = {
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
@@ -22,28 +25,33 @@ let
       '';
     };
   };
+  # These functions are for PCs with the `headless` module.
+  functions = ''
+    import json
+
+    def command(pc, line):
+        pc.succeed(f"echo '{line}' >> /run/ferry/commands")
+
+    def events(pc, condition):
+        """Waits for events that satisfy a jq condition."""
+        lines = pc.wait_until_succeeds(f"jq -ce 'select({condition})' /run/ferry/events", timeout=300)
+        return [json.loads(line) for line in lines.splitlines()]
+
+    def finished(direction, name):
+        ended = '(.state | IN("done", "failed", "refused", "cancelled"))'
+        return f'.direction == "{direction}" and (.path | endswith("/{name}")) and {ended}'
+  '';
 in
 {
-  # `module` applies to both PCs. `script` can use the functions below; `sender` has connected to `receiver`.
+  inherit installed headless functions;
+
+  # `module` applies to both PCs. `script` can use the functions; `sender` has connected to `receiver`.
   pairedTest = name: module: script: pkgs.testers.runNixOSTest {
     inherit name;
-    defaults.imports = [ node module ];
+    defaults.imports = [ headless module ];
     nodes = { sender = { }; receiver = { }; };
     testScript = ''
-      import json
-
-      def command(pc, line):
-          pc.succeed(f"echo '{line}' >> /run/ferry/commands")
-
-      def events(pc, condition):
-          """Waits for events that satisfy a jq condition."""
-          lines = pc.wait_until_succeeds(f"jq -ce 'select({condition})' /run/ferry/events", timeout=300)
-          return [json.loads(line) for line in lines.splitlines()]
-
-      def finished(direction, name):
-          ended = '(.state | IN("done", "failed", "refused", "cancelled"))'
-          return f'.direction == "{direction}" and (.path | endswith("/{name}")) and {ended}'
-
+      ${functions}
       def assert_arrives(name):
           """Waits for a file or folder that was added at the sender and compares both copies."""
           for pc, direction in [(sender, "sending"), (receiver, "receiving")]:

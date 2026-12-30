@@ -1,4 +1,4 @@
-{ pairedTest }:
+{ pairedTest, ... }:
 pairedTest "unreliable" { } ''
   sender.succeed("su alice -c 'cd && mkdir many && head -c 100M /dev/urandom | split -b 100K - many/'")
   for pc in [sender, receiver]:

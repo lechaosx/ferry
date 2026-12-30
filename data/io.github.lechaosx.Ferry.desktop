@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ferry
+Comment=Copy files to another PC
+Exec=ferry %F
+Icon=io.github.lechaosx.Ferry
+Categories=GNOME;GTK;Utility;FileTransfer;Network;
+Keywords=send;copy;move;share;transfer;
+StartupNotify=true

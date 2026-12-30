@@ -7,17 +7,14 @@ use std::{
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::{
-    sync::{mpsc, watch},
-    time::sleep,
-};
+use tokio::{sync::watch, time::sleep};
 use zbus::{
     Connection, DynamicType, MessageStream,
     fdo::DBusProxy,
     wire::{OwnedObjectPath, Type},
 };
 
-use crate::{Event, Peer, PeerId};
+use crate::{Peer, PeerId};
 
 const AVAHI: &str = "org.freedesktop.Avahi";
 const SERVICE: &str = "_ferry._tcp";
@@ -27,35 +24,32 @@ const SERVER_RUNNING: i32 = 2;
 const GROUP_COLLISION: i32 = 3;
 const RETRY: Duration = Duration::from_secs(2);
 
+/// The other PCs, or why none can be found.
+pub type Found = Result<Vec<Peer>, String>;
+
 /// Announces this PC and keeps the list of the others up to date.
-pub async fn run(
-    id: PeerId,
-    port: u16,
-    peers: watch::Sender<Vec<Peer>>,
-    events: mpsc::UnboundedSender<Event>,
-) {
-    let mut reported = None;
+pub async fn run(id: PeerId, port: u16, peers: watch::Sender<Found>) {
     loop {
-        let error = announce_and_browse(id, port, &peers)
-            .await
-            .err()
-            .map(|error| error.to_string());
-        peers.send_replace(vec![]);
-        if let Some(error) = &error
-            && reported.as_ref() != Some(error)
-        {
-            let _ = events.send(Event::DiscoveryFailed(error.clone()));
-        }
-        reported = error;
+        let ended = announce_and_browse(id, port, &peers).await;
+        let nobody = ended.map(|()| vec![]);
+        publish(&peers, nobody.map_err(|error| error.to_string()));
         sleep(RETRY).await;
     }
+}
+
+fn publish(peers: &watch::Sender<Found>, found: Found) {
+    peers.send_if_modified(|peers| {
+        let changed = *peers != found;
+        *peers = found;
+        changed
+    });
 }
 
 /// Returns when everything has to be set up again, as Avahi asks for when its host name changes.
 async fn announce_and_browse(
     id: PeerId,
     port: u16,
-    peers: &watch::Sender<Vec<Peer>>,
+    peers: &watch::Sender<Found>,
 ) -> zbus::Result<()> {
     let bus = Connection::system().await?;
     let mut signals = MessageStream::from(&bus);
@@ -135,12 +129,7 @@ async fn announce_and_browse(
             }
             _ => {}
         }
-        let known = merge(found.values());
-        peers.send_if_modified(|peers| {
-            let changed = *peers != known;
-            *peers = known;
-            changed
-        });
+        publish(peers, Ok(merge(found.values())));
     }
     Ok(())
 }

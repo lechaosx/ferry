@@ -3,8 +3,8 @@ use std::{collections::VecDeque, io, net::SocketAddr, pin::Pin, sync::Arc, time:
 use aws_lc_rs::{rand::SystemRandom, signature::Ed25519KeyPair};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error, ServerConfig,
-    SignatureScheme,
+    AlertDescription, CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName,
+    Error, ServerConfig, SignatureScheme,
     client::{
         AlwaysResolvesClientRawPublicKeys,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -14,7 +14,7 @@ use rustls::{
         CertificateDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime,
     },
     server::{
-        AlwaysResolvesServerRawPublicKeys,
+        Acceptor, AlwaysResolvesServerRawPublicKeys,
         danger::{ClientCertVerified, ClientCertVerifier},
     },
     sign::CertifiedKey,
@@ -28,9 +28,12 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_io_timeout::TimeoutReader;
-use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
+use tokio_rustls::{LazyConfigAcceptor, TlsConnector, TlsStream};
 
-use crate::protocol::{self, Message, PeerId};
+use crate::{
+    Reason,
+    protocol::{self, Message, PeerId},
+};
 
 /// A connection that stays silent for this long is lost.
 pub const SILENCE: Duration = Duration::from_secs(2);
@@ -43,8 +46,12 @@ const OPENING: Duration = Duration::from_secs(5);
 /// open, this stays below the usual limit of 1024 files.
 const OPENINGS: usize = 512;
 
+/// The versions of Ferry's protocol in this one, best first.
+const VERSIONS: &[&[u8]] = &[b"ferry/1"];
+
 pub struct Identity {
     pub id: PeerId,
+    pub versions: Vec<Vec<u8>>,
     key: Arc<CertifiedKey>,
     provider: Arc<CryptoProvider>,
 }
@@ -63,6 +70,7 @@ impl Identity {
             CertificateDer::from(key.public_key().expect("Ed25519 keys have one").to_vec());
         Arc::new(Self {
             id: fingerprint(&public),
+            versions: VERSIONS.iter().map(|version| version.to_vec()).collect(),
             key: Arc::new(CertifiedKey::new(vec![public], key)),
             provider: Arc::new(provider),
         })
@@ -334,22 +342,41 @@ async fn run(
     };
 }
 
-/// Tries all addresses at once and keeps the first connection.
+/// Tries all addresses at once and keeps the first connection. Fails with `Unreachable` or
+/// `Incompatible`.
 pub async fn dial(
     identity: &Identity,
     peer: PeerId,
     addresses: &[SocketAddr],
-) -> Option<Connection> {
+) -> Result<Connection, Reason> {
     let attempts = addresses
         .iter()
         .map(|address| connect(identity, peer, *address));
-    let attempts = attempts.collect::<FuturesUnordered<_>>();
-    let connections = attempts.filter_map(async |attempt| attempt.ok());
-    std::pin::pin!(connections).next().await
+    let mut attempts = attempts.collect::<FuturesUnordered<_>>();
+    let mut reason = Reason::Unreachable;
+    while let Some(attempt) = attempts.next().await {
+        match attempt {
+            Ok(connection) => return Ok(connection),
+            Err(error) if is_incompatible(&error) => reason = Reason::Incompatible,
+            Err(_) => {}
+        }
+    }
+    Err(reason)
+}
+
+fn is_incompatible(error: &io::Error) -> bool {
+    let error = error.get_ref().and_then(|error| error.downcast_ref());
+    matches!(
+        error,
+        Some(
+            Error::NoApplicationProtocol
+                | Error::AlertReceived(AlertDescription::NoApplicationProtocol)
+        )
+    )
 }
 
 async fn connect(identity: &Identity, peer: PeerId, address: SocketAddr) -> io::Result<Connection> {
-    let config = ClientConfig::builder_with_provider(identity.provider.clone())
+    let mut config = ClientConfig::builder_with_provider(identity.provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .dangerous()
@@ -360,6 +387,7 @@ async fn connect(identity: &Identity, peer: PeerId, address: SocketAddr) -> io::
         .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
             identity.key.clone(),
         )));
+    config.alpn_protocols = identity.versions.clone();
     let stream = socket(timeout(SILENCE, TcpStream::connect(address)).await??)?;
     let name = ServerName::from(address.ip());
     let stream = TlsConnector::from(Arc::new(config))
@@ -374,10 +402,11 @@ pub struct Arrival {
     pub opening: Message,
 }
 
+/// Also passes on that a PC without a common version has tried to connect.
 pub async fn listen(
     identity: Arc<Identity>,
     listener: TcpListener,
-    arrivals: mpsc::Sender<Arrival>,
+    arrivals: mpsc::Sender<Result<Arrival, Reason>>,
 ) {
     let mut config = ServerConfig::builder_with_provider(identity.provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -390,7 +419,8 @@ pub async fn listen(
             identity.key.clone(),
         )));
     config.send_tls13_tickets = 0;
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    config.alpn_protocols = identity.versions.clone();
+    let config = Arc::new(config);
     let mut opening = VecDeque::<AbortHandle>::new();
     loop {
         let Ok((stream, address)) = listener.accept().await else {
@@ -405,16 +435,27 @@ pub async fn listen(
         {
             oldest.abort();
         }
-        let (acceptor, arrivals) = (acceptor.clone(), arrivals.clone());
+        let (config, arrivals) = (config.clone(), arrivals.clone());
         let arriving = async move {
-            let stream = acceptor.accept(socket(stream)?).await?;
+            let hello = LazyConfigAcceptor::new(Acceptor::default(), socket(stream)?).await?;
+            // Other programs may also try to connect, for example a browser.
+            let is_ferry = hello.client_hello().alpn().is_some_and(|mut protocols| {
+                protocols.any(|protocol| protocol.starts_with(b"ferry/"))
+            });
+            let stream = match hello.into_stream(config).await {
+                Err(error) if is_ferry && is_incompatible(&error) => {
+                    let _ = arrivals.send(Err(Reason::Incompatible)).await;
+                    return Err(error);
+                }
+                stream => stream?,
+            };
             let mut connection = Connection::new(stream.into(), address);
             if let Some(opening) = connection.incoming.recv().await {
                 let arrival = Arrival {
                     connection,
                     opening,
                 };
-                let _ = arrivals.send(arrival).await;
+                let _ = arrivals.send(Ok(arrival)).await;
             }
             io::Result::Ok(())
         };

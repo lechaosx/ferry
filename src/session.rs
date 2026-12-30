@@ -10,6 +10,7 @@ use tokio::{
 
 use crate::{
     Command, Event, Peer, PeerId, Reason,
+    discovery::Found,
     protocol::{Message, initiate, respond},
     queue::Queue,
     transport::{Arrival, Connection, FAREWELL, Identity, dial, listen},
@@ -26,7 +27,7 @@ pub async fn run(
     identity: Arc<Identity>,
     listener: TcpListener,
     mut visible: JoinSet<()>,
-    mut peers: watch::Receiver<Vec<Peer>>,
+    mut peers: watch::Receiver<Found>,
     folder: PathBuf,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<Event>,
@@ -49,25 +50,32 @@ pub async fn run(
                 Some(command) => session.command(command).await,
                 None => break,
             },
-            Some(arrival) = arrivals.recv() => session.arrival(arrival).await,
+            Some(arrival) = arrivals.recv() => match arrival {
+                Ok(arrival) => session.arrival(arrival).await,
+                Err(reason) => session.turned_away(reason),
+            },
             Some(_) = session.closing.join_next() => {}
             // While a disk is slow, the peer is not read from.
             step = session.phase.next(), if session.queue.has_room() => session.step(step).await,
             () = session.queue.work() => {}
             Ok(()) = peers.changed() => {
-                let _ = session.events.send(Event::Peers(peers.borrow_and_update().clone()));
+                let _ = session.events.send(match peers.borrow_and_update().clone() {
+                    Ok(peers) => Event::Peers(peers),
+                    Err(reason) => Event::DiscoveryFailed(reason),
+                });
             }
         }
     }
-    session.end(Reason::Ended).await;
-    // The port and the name are free for the next start, even if the peer still has to be told.
+    // The port and the name are free for the next start, even if partial files still have to be deleted or
+    // the peer still has to be told.
     drop(visible);
+    session.end(Reason::Ended).await;
     while session.closing.join_next().await.is_some() {}
 }
 
 struct Session {
     identity: Arc<Identity>,
-    peers: watch::Receiver<Vec<Peer>>,
+    peers: watch::Receiver<Found>,
     events: mpsc::UnboundedSender<Event>,
     queue: Queue,
     phase: Phase,
@@ -229,6 +237,13 @@ impl Session {
         }
     }
 
+    fn turned_away(&self, reason: Reason) {
+        // During a session, this would look like its end.
+        if let Phase::Idle = self.phase {
+            let _ = self.events.send(Event::Closed(reason));
+        }
+    }
+
     async fn step(&mut self, step: Step) {
         match (step, &mut self.phase) {
             (
@@ -238,6 +253,7 @@ impl Session {
                 },
             ) => {
                 let (peer, initiator) = (peer.clone(), *initiator);
+                let _ = self.events.send(Event::Code(peer.clone(), code));
                 self.phase = Phase::Confirming {
                     peer,
                     initiator,
@@ -245,7 +261,6 @@ impl Session {
                     ours: false,
                     theirs: false,
                 };
-                let _ = self.events.send(Event::Code(code));
             }
             (Step::Exchanged(Err(reason)), Phase::Pairing { spare, .. }) => match spare.take() {
                 Some((connection, commitment)) => self.answer(connection, commitment, true),
@@ -272,7 +287,7 @@ impl Session {
                     redial(
                         self.identity.clone(),
                         peer.id,
-                        connection.address,
+                        vec![connection.address],
                         self.peers.clone(),
                     )
                     .boxed()
@@ -290,6 +305,7 @@ impl Session {
         self.peers
             .borrow()
             .iter()
+            .flatten()
             .find(|peer| peer.id == id)
             .cloned()
     }
@@ -297,9 +313,7 @@ impl Session {
     fn connect(&mut self, peer: Peer) {
         let (identity, id, addresses) = (self.identity.clone(), peer.id, peer.addresses.clone());
         let exchange = async move {
-            let connection = dial(&identity, id, &addresses)
-                .await
-                .ok_or(Reason::Unreachable)?;
+            let connection = dial(&identity, id, &addresses).await?;
             initiate(connection, identity.id)
                 .await
                 .ok_or(Reason::Declined)
@@ -394,8 +408,13 @@ impl Session {
             } => {
                 match link {
                     Link::Up(connection) => drop(self.closing.spawn(connection.close())),
-                    Link::Down(_) if !initiator => {}
-                    Link::Down(redial) => {
+                    Link::Down(waiting) => {
+                        let redial = if initiator {
+                            waiting
+                        } else {
+                            let peers = self.peers.clone();
+                            redial(self.identity.clone(), peer.id, peer.addresses, peers).boxed()
+                        };
                         let farewell = async move {
                             if let Ok(connection) = timeout(FAREWELL, redial).await {
                                 connection.trust();
@@ -412,24 +431,26 @@ impl Session {
     }
 }
 
+/// Tries the `last` addresses as well as those that are known at the moment.
 async fn redial(
     identity: Arc<Identity>,
     peer: PeerId,
-    last: SocketAddr,
-    peers: watch::Receiver<Vec<Peer>>,
+    last: Vec<SocketAddr>,
+    peers: watch::Receiver<Found>,
 ) -> Connection {
     loop {
         sleep(RETRY).await;
         let mut addresses: Vec<_> = peers
             .borrow()
             .iter()
+            .flatten()
             .filter(|known| known.id == peer)
             .flat_map(|known| known.addresses.clone())
+            .chain(last.iter().copied())
             .collect();
-        if !addresses.contains(&last) {
-            addresses.push(last);
-        }
-        if let Some(connection) = dial(&identity, peer, &addresses).await {
+        addresses.sort();
+        addresses.dedup();
+        if let Ok(connection) = dial(&identity, peer, &addresses).await {
             connection.outbox.control(Message::Resume);
             return connection;
         }
@@ -445,7 +466,7 @@ mod tests {
         Direction, Reason, State,
         entry::scan,
         protocol::{Message, Piece, Progress, initiate},
-        testing::{Pc, Wire, listening, paired, paired_by_hand, within},
+        testing::{Pc, Scratch, Wire, listening, paired, paired_by_hand, within},
         transport::dial,
     };
 
@@ -494,7 +515,12 @@ mod tests {
         a.command(Command::Connect(b.id));
         b.command(Command::Connect(a.id));
 
-        assert_eq!(a.code().await, b.code().await);
+        let (Event::Code(first, code), Event::Code(second, other)) =
+            (a.next().await, b.next().await)
+        else {
+            panic!()
+        };
+        assert_eq!((first.id, second.id, code), (b.id, a.id, other));
         a.command(Command::ConfirmCode(true));
         b.command(Command::ConfirmCode(true));
         assert!(matches!(a.next().await, Event::Connected(peer) if peer.id == b.id));
@@ -549,6 +575,34 @@ mod tests {
         a.command(Command::Connect(b.id));
 
         assert_eq!(a.next().await, Event::Closed(Reason::Unreachable));
+    }
+
+    #[tokio::test]
+    async fn pcs_without_a_common_version_both_tell_their_users() {
+        let mut later = Arc::into_inner(Identity::generate()).unwrap();
+        later.versions = vec![b"ferry/later".into()];
+        let mut a = Pc::start().await;
+        let mut b = Pc::with(later.into(), Scratch::new()).await;
+        a.sees(b.id, b.address);
+
+        a.command(Command::Connect(b.id));
+
+        assert_eq!(a.next().await, Event::Closed(Reason::Incompatible));
+        assert_eq!(b.next().await, Event::Closed(Reason::Incompatible));
+    }
+
+    #[tokio::test]
+    async fn other_programs_that_connect_are_not_reported() {
+        let mut browser = Arc::into_inner(Identity::generate()).unwrap();
+        browser.versions = vec![b"h2".into(), b"http/1.1".into()];
+        let mut a = Pc::start().await;
+
+        assert!(dial(&browser, a.id, &[a.address]).await.is_err());
+
+        // What was reported about the browser would come before this.
+        let _ = silent_stranger(&a).await;
+        a.command(Command::Add(vec!["/nowhere".into()]));
+        assert!(matches!(a.next().await, Event::Transfer(_)));
     }
 
     #[tokio::test]
@@ -627,7 +681,7 @@ mod tests {
         a.sees(them.id, address);
 
         a.command(Command::Connect(them.id));
-        let _silent = within(arrivals.recv()).await.unwrap();
+        let _silent = within(arrivals.recv()).await.unwrap().unwrap();
 
         assert_eq!(a.next().await, Event::Closed(Reason::Unreachable));
     }
@@ -684,6 +738,24 @@ mod tests {
         wire.restore();
 
         while b.next().await != Event::Closed(Reason::Ended) {}
+    }
+
+    #[tokio::test]
+    async fn selected_pc_that_closes_while_the_link_is_down_ends_both_sides() {
+        let (mut a, mut b) = (Pc::start().await, Pc::start().await);
+        let wire = Wire::to(b.address).await;
+        b.sees(a.id, a.address);
+        a.pair_with(wire.address, &mut b).await;
+        wire.cut();
+        assert_eq!(a.next().await, Event::Reconnecting);
+        assert_eq!(b.next().await, Event::Reconnecting);
+        // Avahi forgets the others when the network of its PC goes down.
+        b.sees_nobody();
+
+        b.close();
+
+        assert!(matches!(a.next().await, Event::Connected(_)));
+        assert_eq!(a.next().await, Event::Closed(Reason::Ended));
     }
 
     #[tokio::test]

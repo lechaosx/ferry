@@ -2,11 +2,14 @@
 name = "ferry"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
+adw = { package = "libadwaita", version = "0.9", features = ["v1_7"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 blake3 = "1.8"
 futures-util = "0.3"
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 rustix = { version = "1.1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }

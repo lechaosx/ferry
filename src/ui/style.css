@@ -1,0 +1,8 @@
+/* Shows the card behind the list, as in a boxed list. */
+.card listview {
+  background: none;
+}
+
+window:drop(active) .card {
+  box-shadow: inset 0 0 0 2px var(--accent-color);
+}

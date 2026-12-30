@@ -1,4 +1,4 @@
-{ lib, pkgs, pairedTest }:
+{ lib, pkgs, pairedTest, ... }:
 pairedTest "transfer" {
   # As with a cable between two fresh installations: nothing but link-local addresses, and equal names.
   networking.interfaces.eth1 = {
