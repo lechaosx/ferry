@@ -126,15 +126,20 @@ Ordinary USB ports cannot connect two PCs with a plain cable; USB means Thunderb
 - Rust, GTK4, libadwaita. The UI thread does no file or network I/O.
 - **Avahi** for discovery on every network interface, including a cable's link-local address. Avahi and
   Bluetooth announce the same random per-start identifier, so each PC is listed once.
-- An established encrypted connection, QUIC with **quinn** or **TLS over TCP**, whichever measures faster.
+- One **TLS over TCP** connection (rustls). It measured faster than QUIC with quinn, for less CPU time.
   When it is lost, Ferry redials all known addresses of the peer and continues from the last received byte.
+- **BBR** congestion control on Ferry's own connection where the kernel offers it: with Linux's default,
+  a few percent of packet loss leaves a small fraction of the speed **(call)**.
+- Ferry's own stream for the files, reading and creating many small files at once. rsync was as fast for big
+  files but slower for small ones, and after an interruption it can keep outdated data without an error.
 - A new identity key on every start. The pairing code must resist an attacker who searches for
   matching keys, so nonces are committed before they are revealed. Every connection is refused unless the
   peer proves the key that was paired.
 - Names from the peer are untrusted: path separators, `..` and duplicates within a folder are rejected.
 - Modification time and the executable bit are preserved. Symlinks and special files are skipped, and
   the user is told how many **(call)**.
-- A Nix flake with the package and a NixOS module that enables Avahi and opens the ports Ferry needs.
+- A Nix flake with the package and a NixOS module that enables Avahi, opens the ports Ferry needs and loads
+  the BBR kernel module.
   NetworkManager is required for links 2 and 3; without it, link 1 still works.
 
 ## Verification
