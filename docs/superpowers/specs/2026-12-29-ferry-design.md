@@ -128,6 +128,8 @@ Ordinary USB ports cannot connect two PCs with a plain cable; USB means Thunderb
   Bluetooth announce the same random per-start identifier, so each PC is listed once.
 - One **TLS over TCP** connection (rustls). It measured faster than QUIC with quinn, for less CPU time.
   When it is lost, Ferry redials all known addresses of the peer and continues from the last received byte.
+- The two PCs agree on a protocol version when they connect. If they have none in common, both users are told
+  to update Ferry. This leaves room for faster transports later.
 - **BBR** congestion control on Ferry's own connection where the kernel offers it: with Linux's default,
   a few percent of packet loss leaves a small fraction of the speed **(call)**.
 - Ferry's own stream for the files, reading and creating many small files at once. rsync was as fast for big
