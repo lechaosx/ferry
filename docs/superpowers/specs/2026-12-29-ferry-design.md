@@ -5,7 +5,7 @@ Working name. Items marked **(call)** were proposed by Claude, not requested by 
 ## Why
 
 Moving files between two PCs today means carrying a USB stick, which is annoying. Ferry replaces it:
-open the app on both PCs, connect over whatever link is available, add files on one side and they
+open the app on both PCs, connect over whatever link is available, send files from one side and they
 arrive on the other.
 
 ## Goals
@@ -51,7 +51,7 @@ the links or resume.
     │  photos        2.1 GB   ▓▓▓░ 64 %    ✕   │
     │  report.pdf    340 KB   Show in Files    │
     │                                          │
-    │ Sent                       Add files ▾   │
+    │ Sent                     Send Files | ▾  │
     │  slides.odp    12 MB    ✓                │
     │  ~/Work/slides.odp                       │
     │                                          │
@@ -64,8 +64,8 @@ Before connecting, the window lists the PCs nearby.
    Ferry uses any other link already up and moves back when it returns **(call)**.
 2. Selecting a PC shows the same six-digit code on both screens; both users confirm. Nothing is
    remembered after the app closes **(call)**.
-3. "Add files" opens a file picker, with a second menu item for folders because the picker cannot offer
-   both at once. Dropping or pasting into the window is a shortcut for it.
+3. "Send Files" opens a file picker. The arrow beside it offers "Send Folders…", because the picker cannot
+   offer both at once. Dropping or pasting files and folders into the window is a shortcut for it.
 4. Every added file or folder is one transfer and starts at once; several are sent in the order they were
    added **(call)**. Both PCs can send at the same time. Both list every transfer, see the same progress
    and can cancel. "Sent" appears once the other PC has the complete file.

@@ -2,7 +2,7 @@
 
 Move files between two Linux PCs without a USB stick.
 
-Open Ferry on both PCs, check that they show the same code, and add files on one. They arrive on the
+Open Ferry on both PCs, check that they show the same code, and send files from one. They arrive on the
 other.
 
 > **In development:** there is no app to install yet. This page describes what Ferry is being built to do.
