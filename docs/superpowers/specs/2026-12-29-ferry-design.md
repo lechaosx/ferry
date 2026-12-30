@@ -12,6 +12,7 @@ arrive on the other.
 
 - Minimal, very responsive, native GNOME look.
 - PCs find each other without setup beyond opening the app or plugging in a cable.
+- `nix run` is enough: no change to the system's configuration and no administrator rights.
 - It is always clear where the files are on each PC.
 - Files transfer as soon as they are added, only between PCs whose users paired them, and either side can
   cancel.
@@ -124,8 +125,11 @@ Ordinary USB ports cannot connect two PCs with a plain cable; USB means Thunderb
 ## How it is built
 
 - Rust, GTK4, libadwaita. The UI thread does no file or network I/O.
-- **Avahi** for discovery on every network interface, including a cable's link-local address. Avahi and
+- **mDNS** for discovery on every network interface, including a cable's link-local address. Ferry announces
+  itself instead of asking Avahi, because NixOS turns announcing through Avahi off by default. mDNS and
   Bluetooth announce the same random per-start identifier, so each PC is listed once.
+- Both PCs dial each other at the same time, so that a firewall which drops incoming connections takes the
+  other PC's attempt for the answer to its own.
 - One **TLS over TCP** connection (rustls). It measured faster than QUIC with quinn, for less CPU time.
   When it is lost, Ferry redials all known addresses of the peer and continues from the last received byte.
 - The two PCs agree on a protocol version when they connect. If they have none in common, both users are told
@@ -140,8 +144,8 @@ Ordinary USB ports cannot connect two PCs with a plain cable; USB means Thunderb
 - Names from the peer are untrusted: path separators, `..` and duplicates within a folder are rejected.
 - Modification time and the executable bit are preserved. Symlinks and special files are skipped, and
   the user is told how many **(call)**.
-- A Nix flake with the package and a NixOS module that enables Avahi, opens the ports Ferry needs and loads
-  the BBR kernel module.
+- A Nix flake with the package, and an optional NixOS module that loads the BBR kernel module and opens
+  Ferry's port.
   NetworkManager is required for links 2 and 3; without it, link 1 still works.
 
 ## Verification

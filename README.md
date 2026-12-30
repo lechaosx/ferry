@@ -19,8 +19,7 @@ other.
 
 ## Requirements
 
-Two Linux PCs with [Nix](https://nixos.org). The app is made for GNOME, and a NixOS module will open the
-ports it needs.
+Two Linux PCs with [Nix](https://nixos.org). The app is made for GNOME.
 
 ## More
 
