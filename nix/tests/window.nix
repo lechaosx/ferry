@@ -1,4 +1,4 @@
-{ pkgs, installed, headless, functions, ... }:
+{ pkgs, ferry, desktop, headless, functions, ... }:
 let
   letter = pkgs.writeTextDir "letter.txt" "Hello";
 in
@@ -8,11 +8,11 @@ pkgs.testers.runNixOSTest {
   nodes = {
     receiver = headless;
     sender = {
-      imports = [ installed ];
+      imports = [ desktop ];
       services.cage = {
         enable = true;
         user = "alice";
-        program = pkgs.writeShellScript "ferry" "exec /run/current-system/sw/bin/ferry ${letter}/letter.txt";
+        program = pkgs.writeShellScript "ferry" "exec ${ferry}/bin/ferry ${letter}/letter.txt";
         # The VM has no GPU.
         environment = { WLR_RENDERER = "pixman"; GSK_RENDERER = "cairo"; };
       };
@@ -33,10 +33,15 @@ pkgs.testers.runNixOSTest {
     # From "Cancel" to "Codes Match".
     sender.send_key("shift-tab")
     sender.send_key("ret")
+    events(receiver, 'has("code")')
     command(receiver, "confirm true")
 
     [end] = events(receiver, finished("receiving", "letter.txt"))
     assert end["state"] == "done", end
     assert receiver.succeed("cat /home/alice/received/letter.txt") == "Hello"
+
+    # As with Ctrl+C after `nix run`: the other PC is told, and does not wait for this one to come back.
+    sender.succeed("pkill --signal INT --exact .ferry-wrapped")
+    events(receiver, '.closed == "ended"')
   '';
 }

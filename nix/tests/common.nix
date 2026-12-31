@@ -1,12 +1,14 @@
 { pkgs, self }:
 let
-  installed = {
-    imports = [ self.nixosModules.default ];
-    programs.ferry.enable = true;
+  ferry = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  # Everything that matters to Ferry is as in NixOS with GNOME: the firewall is on, and Avahi runs but does
+  # not let programs announce themselves.
+  desktop = {
+    services.avahi.enable = true;
     users.users.alice.isNormalUser = true;
   };
   headless = {
-    imports = [ installed ];
+    imports = [ desktop ];
     environment.systemPackages = [ pkgs.jq ];
     systemd.services.ferry = {
       wantedBy = [ "multi-user.target" ];
@@ -20,7 +22,7 @@ let
       script = ''
         touch /run/ferry/commands
         tail -n +1 -f /run/ferry/commands |
-          ${self.packages.${pkgs.stdenv.hostPlatform.system}.default.headless}/bin/headless received \
+          ${ferry.headless}/bin/headless received \
           > /run/ferry/events
       '';
     };
@@ -43,7 +45,8 @@ let
   '';
 in
 {
-  inherit installed headless functions;
+  inherit ferry desktop headless functions;
+  ferryModule = self.nixosModules.default;
 
   # `module` applies to both PCs. `script` can use the functions; `sender` has connected to `receiver`.
   pairedTest = name: module: script: pkgs.testers.runNixOSTest {

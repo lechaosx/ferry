@@ -1,7 +1,6 @@
 use std::{collections::VecDeque, io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 use aws_lc_rs::{rand::SystemRandom, signature::Ed25519KeyPair};
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use rustls::{
     AlertDescription, CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName,
     Error, ServerConfig, SignatureScheme,
@@ -14,37 +13,31 @@ use rustls::{
         CertificateDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime,
     },
     server::{
-        Acceptor, AlwaysResolvesServerRawPublicKeys,
+        AlwaysResolvesServerRawPublicKeys,
         danger::{ClientCertVerified, ClientCertVerifier},
     },
     sign::CertifiedKey,
 };
 use socket2::SockRef;
 use tokio::{
-    io::{AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
     task::{AbortHandle, JoinSet},
     time::{sleep, timeout},
 };
 use tokio_io_timeout::TimeoutReader;
-use tokio_rustls::{LazyConfigAcceptor, TlsConnector, TlsStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
-use crate::{
-    Reason,
-    protocol::{self, Message, PeerId},
-};
+use crate::protocol::{self, Message, PeerId};
 
 /// A connection that stays silent for this long is lost.
 pub const SILENCE: Duration = Duration::from_secs(2);
 const HEARTBEAT: Duration = Duration::from_millis(500);
 /// How long a paired peer is given to hear that the session has ended.
 pub const FAREWELL: Duration = Duration::from_secs(30);
-/// How long a new connection may take until its first message.
-const OPENING: Duration = Duration::from_secs(5);
-/// How many new connections may wait for their first message. Together with everything else that is
-/// open, this stays below the usual limit of 1024 files.
-const OPENINGS: usize = 512;
+/// How long a new connection may take until the peer has proved its key, and then until its first message.
+pub const OPENING: Duration = Duration::from_secs(5);
 
 /// The versions of Ferry's protocol in this one, best first.
 const VERSIONS: &[&[u8]] = &[b"ferry/1"];
@@ -75,6 +68,39 @@ impl Identity {
             provider: Arc::new(provider),
         })
     }
+
+    fn client(&self, peer: PeerId) -> ClientConfig {
+        let mut config = ClientConfig::builder_with_provider(self.provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("the provider supports TLS 1.3")
+            .dangerous()
+            .with_custom_certificate_verifier(self.only(peer))
+            .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
+                self.key.clone(),
+            )));
+        config.alpn_protocols = self.versions.clone();
+        config
+    }
+
+    fn server(&self, peer: PeerId) -> ServerConfig {
+        let mut config = ServerConfig::builder_with_provider(self.provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("the provider supports TLS 1.3")
+            .with_client_cert_verifier(self.only(peer))
+            .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
+                self.key.clone(),
+            )));
+        config.send_tls13_tickets = 0;
+        config.alpn_protocols = self.versions.clone();
+        config
+    }
+
+    fn only(&self, peer: PeerId) -> Arc<Pinned> {
+        Arc::new(Pinned {
+            expected: peer,
+            provider: self.provider.clone(),
+        })
+    }
 }
 
 /// With raw public keys, rustls passes the key in place of a certificate.
@@ -82,16 +108,16 @@ fn fingerprint(key: &CertificateDer) -> PeerId {
     PeerId(blake3::hash(key).into())
 }
 
-/// Accepts a peer that proves its key, and only the expected one if there is any.
+/// Accepts only a peer that proves the key it is named after.
 #[derive(Debug)]
 struct Pinned {
-    expected: Option<PeerId>,
+    expected: PeerId,
     provider: Arc<CryptoProvider>,
 }
 
 impl Pinned {
     fn check(&self, key: &CertificateDer) -> Result<(), Error> {
-        if self.expected.is_none_or(|peer| peer == fingerprint(key)) {
+        if self.expected == fingerprint(key) {
             Ok(())
         } else {
             Err(CertificateError::ApplicationVerificationFailure.into())
@@ -226,13 +252,7 @@ impl Outbox {
 }
 
 impl Connection {
-    fn new(stream: TlsStream<Socket>, address: SocketAddr) -> Self {
-        let key = &stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .expect("both sides must present a key")[0];
-        let peer = fingerprint(key);
+    fn new(stream: TlsStream<Socket>, peer: PeerId, address: SocketAddr) -> Self {
         let (received, incoming) = mpsc::channel(4);
         let (control, control_queue) = mpsc::unbounded_channel();
         let (data, data_queue) = mpsc::channel(4);
@@ -342,26 +362,53 @@ async fn run(
     };
 }
 
-/// Tries all addresses at once and keeps the first connection. Fails with `Unreachable` or
-/// `Incompatible`.
-pub async fn dial(
-    identity: &Identity,
-    peer: PeerId,
-    addresses: &[SocketAddr],
-) -> Result<Connection, Reason> {
-    let attempts = addresses
-        .iter()
-        .map(|address| connect(identity, peer, *address));
-    let mut attempts = attempts.collect::<FuturesUnordered<_>>();
-    let mut reason = Reason::Unreachable;
-    while let Some(attempt) = attempts.next().await {
-        match attempt {
-            Ok(connection) => return Ok(connection),
-            Err(error) if is_incompatible(&error) => reason = Reason::Incompatible,
-            Err(_) => {}
-        }
+/// Begins every connection, whichever versions of the protocol the two PCs have.
+const GREETING: &[u8] = b"ferry\r\n";
+
+pub enum Failure {
+    /// This PC and that one have no version of the protocol in common.
+    Incompatible(PeerId),
+    Other,
+}
+
+impl From<io::Error> for Failure {
+    fn from(_: io::Error) -> Self {
+        Self::Other
     }
-    Err(reason)
+}
+
+/// Both PCs do the same, because both have dialled if their attempts met on the way. Fails if the other PC
+/// is not the `expected` one.
+pub async fn open(
+    identity: &Identity,
+    stream: TcpStream,
+    expected: Option<PeerId>,
+) -> Result<Connection, Failure> {
+    let address = stream.peer_addr()?;
+    let mut stream = socket(stream)?;
+    stream
+        .write_all(&[GREETING, &identity.id.0].concat())
+        .await?;
+    let mut greeting = [0; GREETING.len()];
+    stream.read_exact(&mut greeting).await?;
+    let mut peer = PeerId([0; 32]);
+    stream.read_exact(&mut peer.0).await?;
+    if greeting != GREETING || peer == identity.id || expected.is_some_and(|id| id != peer) {
+        return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+    }
+    let stream: io::Result<TlsStream<Socket>> = if identity.id < peer {
+        let name = ServerName::from(address.ip());
+        let connector = TlsConnector::from(Arc::new(identity.client(peer)));
+        connector.connect(name, stream).await.map(Into::into)
+    } else {
+        let acceptor = TlsAcceptor::from(Arc::new(identity.server(peer)));
+        acceptor.accept(stream).await.map(Into::into)
+    };
+    match stream {
+        Ok(stream) => Ok(Connection::new(stream, peer, address)),
+        Err(error) if is_incompatible(&error) => Err(Failure::Incompatible(peer)),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn is_incompatible(error: &io::Error) -> bool {
@@ -375,91 +422,70 @@ fn is_incompatible(error: &io::Error) -> bool {
     )
 }
 
-async fn connect(identity: &Identity, peer: PeerId, address: SocketAddr) -> io::Result<Connection> {
-    let mut config = ClientConfig::builder_with_provider(identity.provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io::Error::other)?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned {
-            expected: Some(peer),
-            provider: identity.provider.clone(),
-        }))
-        .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(
-            identity.key.clone(),
-        )));
-    config.alpn_protocols = identity.versions.clone();
-    let stream = socket(timeout(SILENCE, TcpStream::connect(address)).await??)?;
-    let name = ServerName::from(address.ip());
-    let stream = TlsConnector::from(Arc::new(config))
-        .connect(name, stream)
-        .await?;
-    Ok(Connection::new(stream.into(), address))
-}
-
-/// A connection from another PC, with its first message.
-pub struct Arrival {
-    pub connection: Connection,
-    pub opening: Message,
-}
-
-/// Also passes on that a PC without a common version has tried to connect.
+/// Opens connections from other PCs, up to `limit` at the same time.
 pub async fn listen(
     identity: Arc<Identity>,
     listener: TcpListener,
-    arrivals: mpsc::Sender<Result<Arrival, Reason>>,
+    limit: usize,
+    opened: mpsc::Sender<Opened>,
 ) {
-    let mut config = ServerConfig::builder_with_provider(identity.provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("the provider supports TLS 1.3")
-        .with_client_cert_verifier(Arc::new(Pinned {
-            expected: None,
-            provider: identity.provider.clone(),
-        }))
-        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
-            identity.key.clone(),
-        )));
-    config.send_tls13_tickets = 0;
-    config.alpn_protocols = identity.versions.clone();
-    let config = Arc::new(config);
-    let mut opening = VecDeque::<AbortHandle>::new();
+    let mut opening = Newest::new(limit);
     loop {
-        let Ok((stream, address)) = listener.accept().await else {
+        let Ok((stream, _)) = listener.accept().await else {
             // Accepting fails at once while the process has too many open files.
             sleep(HEARTBEAT).await;
             continue;
         };
-        opening.retain(|task| !task.is_finished());
-        // A peer that means it needs only a moment, so the oldest is the least likely to be one.
-        if opening.len() == OPENINGS
-            && let Some(oldest) = opening.pop_front()
+        opening.spawn(open_and_send(
+            identity.clone(),
+            stream,
+            None,
+            opened.clone(),
+        ));
+    }
+}
+
+/// A new connection, or the PC that has no version in common with this one.
+pub type Opened = Result<Connection, PeerId>;
+
+/// Returns whether there is a connection.
+pub async fn open_and_send(
+    identity: Arc<Identity>,
+    stream: TcpStream,
+    expected: Option<PeerId>,
+    opened: mpsc::Sender<Opened>,
+) -> bool {
+    let result = match timeout(OPENING, open(&identity, stream, expected)).await {
+        Ok(Ok(connection)) => Ok(connection),
+        Ok(Err(Failure::Incompatible(peer))) => Err(peer),
+        _ => return false,
+    };
+    let connected = result.is_ok();
+    let _ = opened.send(result).await;
+    connected
+}
+
+/// Tasks that wait for a peer. A peer that means it needs only a moment, so the oldest task makes room for
+/// a new one.
+pub struct Newest {
+    tasks: VecDeque<AbortHandle>,
+    limit: usize,
+}
+
+impl Newest {
+    pub fn new(limit: usize) -> Self {
+        let tasks = VecDeque::new();
+        Self { tasks, limit }
+    }
+
+    pub fn spawn<T: Send + 'static>(&mut self, task: impl Future<Output = T> + Send + 'static) {
+        self.tasks.retain(|task| !task.is_finished());
+        if self.tasks.len() == self.limit
+            && let Some(oldest) = self.tasks.pop_front()
         {
             oldest.abort();
         }
-        let (config, arrivals) = (config.clone(), arrivals.clone());
-        let arriving = async move {
-            let hello = LazyConfigAcceptor::new(Acceptor::default(), socket(stream)?).await?;
-            // Other programs may also try to connect, for example a browser.
-            let is_ferry = hello.client_hello().alpn().is_some_and(|mut protocols| {
-                protocols.any(|protocol| protocol.starts_with(b"ferry/"))
-            });
-            let stream = match hello.into_stream(config).await {
-                Err(error) if is_ferry && is_incompatible(&error) => {
-                    let _ = arrivals.send(Err(Reason::Incompatible)).await;
-                    return Err(error);
-                }
-                stream => stream?,
-            };
-            let mut connection = Connection::new(stream.into(), address);
-            if let Some(opening) = connection.incoming.recv().await {
-                let arrival = Arrival {
-                    connection,
-                    opening,
-                };
-                let _ = arrivals.send(Ok(arrival)).await;
-            }
-            io::Result::Ok(())
-        };
-        opening.push_back(tokio::spawn(timeout(OPENING, arriving)).abort_handle());
+        self.tasks.push_back(tokio::spawn(task).abort_handle());
     }
 }
 
@@ -467,15 +493,35 @@ pub async fn listen(
 mod tests {
     use std::{io::Read, net, thread};
 
+    use futures_util::future::pending;
     use tokio::task::yield_now;
 
     use super::*;
-    use crate::testing::{listening, within};
+    use crate::testing::{OPENINGS, dial, listening, within};
+
+    #[tokio::test]
+    async fn pc_that_cannot_prove_its_id_is_refused() {
+        let me = Identity::generate();
+        // The PC with the lower id is the client.
+        for claimed in [PeerId([0; 32]), PeerId([255; 32])] {
+            let mut stranger = Arc::into_inner(Identity::generate()).unwrap();
+            stranger.id = claimed;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let me_id = me.id;
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _connection = open(&stranger, stream, Some(me_id)).await;
+                pending::<()>().await;
+            });
+
+            assert!(within(dial(&me, claimed, address)).await.is_err());
+        }
+    }
 
     #[tokio::test]
     async fn idle_connections_make_room_for_new_ones() {
-        allow_open_files();
-        let (_, address, _arrivals) = listening().await;
+        let (_, address, _opened) = listening().await;
         // While its clock stands still, `listen` closes nothing for its age.
         tokio::time::pause();
         let clients = thread::spawn(move || {
@@ -485,37 +531,13 @@ mod tests {
             oldest
                 .set_read_timeout(Some(Duration::from_secs(60)))
                 .unwrap();
-            oldest.read(&mut [0])
+            oldest.read_to_end(&mut vec![])
         });
 
         while !clients.is_finished() {
             yield_now().await;
         }
 
-        assert_eq!(clients.join().unwrap().unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn peer_that_only_stays_connected_is_dropped() {
-        let (them, address, _arrivals) = listening().await;
-        let mut connection = dial(&Identity::generate(), them.id, &[address])
-            .await
-            .unwrap();
-
-        assert!(within(connection.incoming.recv()).await.is_none());
-    }
-
-    /// Here, both ends of the connections count against the limit.
-    fn allow_open_files() {
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: both only access `limit`.
-        unsafe {
-            libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
-            limit.rlim_cur = limit.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
-        }
+        clients.join().unwrap().unwrap();
     }
 }

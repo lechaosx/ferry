@@ -5,7 +5,7 @@ pairedTest "transfer" {
     ipv4.addresses = lib.mkForce [ ];
     ipv6.addresses = lib.mkForce [ ];
   };
-  services.avahi.settings.server.host-name = "nixos";
+  networking.hostName = "nixos";
   environment.systemPackages = [ pkgs.dosfstools ];
   # Past the limit that is set below, writing then fails, as in a file system, instead of ending Ferry.
   systemd.services.ferry.script = lib.mkBefore "trap '' XFSZ";
@@ -21,8 +21,8 @@ pairedTest "transfer" {
 
   assert_arrives("photos")
   receiver.succeed("test -x /home/alice/received/photos/run")
-  [name, other] = [events(pc, '.peers | length > 0')[-1]["peers"][0]["name"] for pc in [sender, receiver]]
-  assert name != other, name
+  names = [events(pc, '.peers | length > 0')[-1]["peers"][0]["name"] for pc in [sender, receiver]]
+  assert names == ["nixos", "nixos"], names
 
   # Stands in for a file system with a limit, such as the 4 GiB of FAT.
   receiver.succeed("prlimit --pid $(pgrep headless) --fsize=20000000:")

@@ -13,7 +13,11 @@
         };
         cargoLock.lockFile = ./Cargo.lock;
         nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
-        buildInputs = with pkgs; [ aws-lc gtk4 libadwaita adwaita-icon-theme ];
+        buildInputs = with pkgs; [ aws-lc gtk4 libadwaita ];
+        # The desktop may have no icon theme with these icons. If it has one, that comes first.
+        preFixup = ''
+          gappsWrapperArgs+=(--suffix XDG_DATA_DIRS : ${pkgs.adwaita-icon-theme}/share)
+        '';
         cargoBuildFlags = [ "--bins" "--examples" ];
         # For the VM tests.
         outputs = [ "out" "headless" ];

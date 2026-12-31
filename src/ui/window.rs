@@ -8,6 +8,7 @@ use std::{
 use adw::prelude::*;
 use ferry::{Command, Event, PORT, Peer, Reason, State, TransferId};
 use gtk::{gdk, gio, glib};
+use rustix::process::Signal;
 use tokio::sync::mpsc;
 
 use super::{
@@ -24,6 +25,8 @@ pub struct Window {
     disconnect: gtk::Button,
     banner: adw::Banner,
     toasts: adw::ToastOverlay,
+    /// The one that is shown, with its text.
+    toast: RefCell<Option<(adw::Toast, gtk::Label)>>,
     /// What is received, or the other PCs before that.
     top: gtk::Stack,
     failure: adw::StatusPage,
@@ -84,7 +87,7 @@ impl Window {
         self.commands.borrow().is_some()
     }
 
-    pub fn add(&self, files: impl IntoIterator<Item = gio::File>) {
+    pub fn add(self: &Rc<Self>, files: impl IntoIterator<Item = gio::File>) {
         let paths = files.into_iter().map(|file| file.path());
         let (here, elsewhere): (Vec<_>, Vec<_>) = paths.partition(Option::is_some);
         if !elsewhere.is_empty() {
@@ -141,7 +144,10 @@ impl Window {
         let searching = adw::StatusPage::builder()
             .paintable(&adw::SpinnerPaintable::new(None::<&gtk::Widget>))
             .title("Looking for Other PCs")
-            .description("Open Ferry on another PC in the same network")
+            .description(
+                "Open Ferry on another PC in the same network. If it does not appear, a firewall may \
+                 block UDP port 5353.",
+            )
             .build();
         let nearby = list_of(&peers);
         let group = adw::PreferencesGroup::builder()
@@ -214,6 +220,7 @@ impl Window {
             disconnect,
             banner,
             toasts,
+            toast: RefCell::default(),
             top,
             failure,
             discovery_failed: Cell::new(false),
@@ -256,6 +263,22 @@ impl Window {
             glib::Propagation::Proceed,
             move |_| window.close()
         ));
+        // Ctrl+C after `nix run`, or the end of the user's session. A second signal ends Ferry at once.
+        for signal in [Signal::INT, Signal::TERM] {
+            glib_unix::unix_signal_add_local(
+                signal.as_raw(),
+                glib::clone!(
+                    #[weak(rename_to = window)]
+                    self,
+                    #[upgrade_or]
+                    glib::ControlFlow::Break,
+                    move || {
+                        window.quit();
+                        glib::ControlFlow::Break
+                    }
+                ),
+            );
+        }
         self.transfers
             .sent
             .items
@@ -373,7 +396,7 @@ impl Window {
         self.window.add_action_entries([action.build()]);
     }
 
-    fn add_chosen(&self, files: Result<gio::ListModel, glib::Error>) {
+    fn add_chosen(self: &Rc<Self>, files: Result<gio::ListModel, glib::Error>) {
         // Fails when the user cancels.
         if let Ok(files) = files {
             self.add(files.iter::<gio::File>().flatten());
@@ -407,11 +430,13 @@ impl Window {
     }
 
     fn close(self: &Rc<Self>) -> glib::Propagation {
-        self.ask_to_stop("Close", |window| {
-            window.commands.take();
-            window.window.destroy();
-        });
+        self.ask_to_stop("Close", Self::quit);
         glib::Propagation::Stop
+    }
+
+    fn quit(&self) {
+        self.commands.take();
+        self.window.destroy();
     }
 
     /// Asks first if this would stop a transfer.
@@ -482,9 +507,8 @@ impl Window {
             }
             Event::DiscoveryFailed(reason) => {
                 let reason = glib::markup_escape_text(&reason);
-                let description = format!(
-                    "Ferry finds them with Avahi. Check that its service is running.\n\n{reason}"
-                );
+                let description =
+                    format!("Something keeps Ferry from using the network.\n\n{reason}");
                 self.failure.set_description(Some(&description));
                 self.discovery_failed.set(true);
                 self.show_peers(vec![]);
@@ -516,6 +540,9 @@ impl Window {
                 self.banner.set_button_label(None);
                 self.banner.set_revealed(true);
             }
+            Event::Incompatible => {
+                self.toast("Another PC could not connect. Update Ferry on both PCs.");
+            }
             Event::Closed(reason) => self.closed(reason),
             Event::Transfer(_) => unreachable!("`run` handles these"),
         }
@@ -534,22 +561,19 @@ impl Window {
                 Reason::Declined => self.toast(&format!(
                     "{name} is already connected. Disconnect there first."
                 )),
-                Reason::Unreachable => self.toast(&format!("{name} cannot be reached")),
-                Reason::Incompatible => {
-                    let dialog = adw::AlertDialog::new(
-                        Some("Update Ferry on Both PCs"),
-                        Some(
-                            "The two PCs have versions of Ferry that cannot connect to each other.",
-                        ),
-                    );
-                    dialog.add_response("close", "Close");
-                    self.show_dialog(dialog);
-                }
+                Reason::Unreachable => self.explain(
+                    &format!("{name} Cannot Be Reached"),
+                    &format!(
+                        "Check that Ferry is still open there and that both PCs are in the same \
+                         network. If a firewall blocks Ferry, let TCP port {PORT} through on one of them."
+                    ),
+                ),
+                Reason::Incompatible => self.explain(
+                    "Update Ferry on Both PCs",
+                    "The two PCs have versions of Ferry that cannot connect to each other.",
+                ),
                 Reason::Ended => {}
             };
-        }
-        if let Reason::Incompatible = reason {
-            return self.toast("Another PC could not connect. Update Ferry on both PCs.");
         }
         let phase = self.phase.replace(Phase::Ended);
         match phase {
@@ -663,16 +687,35 @@ impl Window {
         }
     }
 
-    fn toast(&self, text: &str) {
-        self.toasts.dismiss_all();
-        // The title of a toast does not wrap in a narrow window.
+    fn explain(&self, heading: &str, text: &str) {
+        let dialog = adw::AlertDialog::new(Some(heading), Some(text));
+        dialog.add_response("close", "Close");
+        self.show_dialog(dialog);
+    }
+
+    fn toast(self: &Rc<Self>, text: &str) {
+        if let Some((toast, title)) = &*self.toast.borrow() {
+            title.set_label(text);
+            // Shows it for longer. Other PCs can cause more toasts than a window could show one by one.
+            return self.toasts.add_toast(toast.clone());
+        }
+        // The title of a toast does not wrap in a narrow window. A label only gets the height that it needs
+        // at its natural width, so that has to fit into the window.
         let title = gtk::Label::builder()
             .label(text)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(25)
             .css_classes(["heading"])
             .build();
-        self.toasts
-            .add_toast(adw::Toast::builder().custom_title(&title).build());
+        let toast = adw::Toast::builder().custom_title(&title).build();
+        toast.connect_dismissed(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| drop(window.toast.take())
+        ));
+        self.toast.replace(Some((toast.clone(), title)));
+        self.toasts.add_toast(toast);
     }
 }
 

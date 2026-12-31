@@ -80,6 +80,7 @@ fn describe(event: Event) -> Value {
                 "details": details,
             })
         }
+        Event::Incompatible => json!({ "incompatible": true }),
         Event::Closed(reason) => json!({ "closed": format!("{reason:?}").to_lowercase() }),
     }
 }

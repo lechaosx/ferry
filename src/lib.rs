@@ -1,5 +1,6 @@
 mod discovery;
 pub mod entry;
+mod meeting;
 mod protocol;
 mod queue;
 mod session;
@@ -9,6 +10,7 @@ mod transfer;
 mod transport;
 
 use std::{
+    collections::BTreeMap,
     io,
     net::{self, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
@@ -22,6 +24,7 @@ use tokio::{
     task::JoinSet,
 };
 
+use discovery::{Announcement, Discovery};
 pub use protocol::PeerId;
 pub use transfer::{Direction, State, Transfer, TransferId};
 
@@ -41,7 +44,7 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Peers(Vec<Peer>),
-    /// No other PC can be found until the next `Peers`, for example because Avahi is not running.
+    /// No other PC can be found until the next `Peers`.
     DiscoveryFailed(String),
     /// The code to compare with this PC, which may have connected by itself; answered with `ConfirmCode`.
     Code(Peer, u32),
@@ -49,6 +52,8 @@ pub enum Event {
     Reconnecting,
     Transfer(Transfer),
     Closed(Reason),
+    /// A PC without a common version of the protocol tried to connect while this one was idle.
+    Incompatible,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,8 +71,7 @@ pub enum Reason {
     Declined,
     /// One of the users disconnected.
     Ended,
-    /// The two PCs have no version of the protocol in common. Also reported when such a PC tried to
-    /// connect to this one while it was idle.
+    /// The two PCs have no version of the protocol in common.
     Incompatible,
 }
 
@@ -92,13 +96,22 @@ pub fn start(
     };
     let identity = transport::Identity::generate();
     let (commands, queue) = mpsc::unbounded_channel();
-    let (sender, peers) = watch::channel(Ok(vec![]));
-    let mut visible = JoinSet::new();
-    let discovery = discovery::run(identity.id, PORT, sender);
-    visible.spawn_on(discovery, runtime.handle());
+    let (sender, nearby) = watch::channel(Ok(vec![]));
+    let (announcement, announced) = watch::channel(Announcement {
+        listed: true,
+        doors: BTreeMap::new(),
+    });
+    let mut running = JoinSet::new();
+    let discovering = discovery::run(identity.id, PORT, announced, sender);
+    running.spawn_on(discovering, runtime.handle());
+    let discovery = Discovery {
+        announcement,
+        nearby,
+        running,
+    };
     thread::spawn(move || {
         runtime.block_on(session::run(
-            identity, listener, visible, peers, folder, queue, events,
+            identity, listener, discovery, folder, queue, events,
         ))
     });
     Ok(commands)

@@ -638,8 +638,8 @@ mod tests {
     use super::*;
     use crate::{
         Command, Event, Reason,
-        testing::{Pc, Scratch, Wire, paired, paired_by_hand, within},
-        transport::{Connection, SILENCE, dial},
+        testing::{Pc, Scratch, Wire, paired, paired_by_hand, reconnect_by_hand, within},
+        transport::{Connection, SILENCE},
     };
 
     const BIG: usize = 20_000_000;
@@ -860,8 +860,7 @@ mod tests {
         data(&connection, start_of(1), b"a");
         let done = b.done(Direction::Receiving).await.state;
 
-        let mut connection = dial(&identity, b.id, &[b.address]).await.unwrap();
-        connection.outbox.control(Message::Resume);
+        let mut connection = reconnect_by_hand(&identity, &b).await;
         // The user has cancelled it in the meantime.
         connection.outbox.control(Message::Queue([].into()));
 
@@ -1115,7 +1114,7 @@ mod tests {
 
         b.close();
 
-        assert!(within(&mut b.announced).await.is_err());
+        b.unlisted().await;
         assert_eq!(b.received(), ["big.ferry-part"]);
         drop(stall);
         while b.next().await != Event::Closed(Reason::Ended) {}

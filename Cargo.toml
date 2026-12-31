@@ -9,9 +9,11 @@ adw = { package = "libadwaita", version = "0.9", features = ["v1_7"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 blake3 = "1.8"
 futures-util = "0.3"
+glib-unix = "0.22"
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs", "process", "system"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_bytes = "0.11"
@@ -19,7 +21,6 @@ socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.55", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-io-timeout = "1.2"
 tokio-rustls = { version = "0.26", default-features = false }
-zbus = { version = "6.11", default-features = false, features = ["proxy", "tokio"] }
 
 [dev-dependencies]
 libc = "0.2"

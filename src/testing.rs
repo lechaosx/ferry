@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env, fs,
     net::SocketAddr,
     ops::Deref,
@@ -15,17 +16,17 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, tcp},
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     task::JoinSet,
     time::timeout,
 };
 
 use crate::{
-    Command, Direction, Event, Peer, PeerId, Reason, State, Transfer,
-    discovery::Found,
+    Command, Direction, Event, Peer, PeerId, State, Transfer,
+    discovery::{Announcement, Discovery, Door, Found, Nearby},
     protocol::{Message, initiate},
     session,
-    transport::{Arrival, Connection, Identity, dial, listen},
+    transport::{Connection, Failure, Identity, Opened, listen, open},
 };
 
 /// An empty folder, deleted at the end of the test.
@@ -70,21 +71,29 @@ pub async fn within<T>(waiting: impl Future<Output = T>) -> T {
         .expect("this should have happened long ago")
 }
 
+/// Fails if another PC is at `address`.
+pub async fn dial(
+    identity: &Identity,
+    peer: PeerId,
+    address: SocketAddr,
+) -> Result<Connection, Failure> {
+    open(identity, TcpStream::connect(address).await?, Some(peer)).await
+}
+
 /// A PC on loopback that accepts connections.
-pub async fn listening() -> (
-    Arc<Identity>,
-    SocketAddr,
-    mpsc::Receiver<Result<Arrival, Reason>>,
-) {
+pub async fn listening() -> (Arc<Identity>, SocketAddr, mpsc::Receiver<Opened>) {
     let identity = Identity::generate();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (sender, arrivals) = mpsc::channel(1);
-    tokio::spawn(listen(identity.clone(), listener, sender));
-    (identity, address, arrivals)
+    let (sender, opened) = mpsc::channel(1);
+    tokio::spawn(listen(identity.clone(), listener, OPENINGS, sender));
+    (identity, address, opened)
 }
 
-/// A running session, with loopback instead of Avahi.
+/// How many connections `listening` lets wait.
+pub const OPENINGS: usize = 8;
+
+/// A running session, with loopback instead of mDNS.
 pub struct Pc {
     pub id: PeerId,
     pub address: SocketAddr,
@@ -93,9 +102,8 @@ pub struct Pc {
     pub received: Scratch,
     commands: Option<mpsc::UnboundedSender<Command>>,
     events: mpsc::UnboundedReceiver<Event>,
-    peers: watch::Sender<Found>,
-    /// Ends when the PC would no longer be announced.
-    pub announced: oneshot::Receiver<()>,
+    nearby: watch::Sender<Found>,
+    announcement: watch::Receiver<Announcement>,
 }
 
 impl Pc {
@@ -112,20 +120,22 @@ impl Pc {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let folder = Scratch::new();
-        let (peers, seen) = watch::channel(Ok(vec![]));
+        let (nearby, seen) = watch::channel(Ok(vec![]));
         let (commands, queue) = mpsc::unbounded_channel();
         let (sender, events) = mpsc::unbounded_channel();
-        let (announcing, announced) = oneshot::channel::<()>();
-        let mut visible = JoinSet::new();
-        visible.spawn(async {
-            let _announcing = announcing;
-            std::future::pending().await
+        let (announcing, announced) = watch::channel(Announcement {
+            listed: true,
+            doors: BTreeMap::new(),
         });
+        let discovery = Discovery {
+            announcement: announcing,
+            nearby: seen,
+            running: JoinSet::new(),
+        };
         tokio::spawn(session::run(
             identity,
             listener,
-            visible,
-            seen,
+            discovery,
             received.to_path_buf(),
             queue,
             sender,
@@ -137,22 +147,62 @@ impl Pc {
             received,
             commands: Some(commands),
             events,
-            peers,
-            announced,
+            nearby,
+            announcement: announced,
         }
     }
 
     pub fn sees(&self, id: PeerId, address: SocketAddr) {
-        let peer = Peer {
-            id,
-            name: "other".into(),
-            addresses: vec![address],
-        };
-        self.peers.send(Ok(vec![peer])).unwrap();
+        self.nearby
+            .send(Ok(vec![nearby(id, address, None)]))
+            .unwrap();
     }
 
     pub fn sees_nobody(&self) {
-        self.peers.send(Ok(vec![])).unwrap();
+        self.nearby.send(Ok(vec![])).unwrap();
+    }
+
+    /// From now on, `other` is told what this PC announces. `address` is where this PC says it is.
+    pub fn is_seen_by(&self, other: &Pc, address: SocketAddr) {
+        let (id, other_id) = (self.id, other.id);
+        let (mut announcement, nearby_of_other) = (self.announcement.clone(), other.nearby.clone());
+        let tell = move |announcement: &mut watch::Receiver<Announcement>| {
+            let door = announcement
+                .borrow_and_update()
+                .doors
+                .get(&other_id)
+                .copied();
+            let _ = nearby_of_other.send(Ok(vec![nearby(id, address, door)]));
+        };
+        tell(&mut announcement);
+        tokio::spawn(async move {
+            while announcement.changed().await.is_ok() {
+                tell(&mut announcement);
+            }
+        });
+    }
+
+    pub fn is_asked_by(&self, strangers: impl Iterator<Item = PeerId>, address: SocketAddr) {
+        let door = Door {
+            port: address.port(),
+            asks: true,
+        };
+        let strangers = strangers.map(|id| nearby(id, address, Some(door)));
+        self.nearby.send(Ok(strangers.collect())).unwrap();
+    }
+
+    /// Waits until this PC has at least as many doors, and fails if it has more.
+    pub async fn answers(&self, number: usize) {
+        let mut announcement = self.announcement.clone();
+        let doors = announcement.wait_for(|announcement| announcement.doors.len() >= number);
+        assert_eq!(within(doors).await.unwrap().doors.len(), number);
+    }
+
+    /// Waits until the other PCs would no longer list this one.
+    pub async fn unlisted(&self) {
+        let mut announcement = self.announcement.clone();
+        let unlisted = announcement.wait_for(|announcement| !announcement.listed);
+        within(unlisted).await.unwrap();
     }
 
     pub fn command(&self, command: Command) {
@@ -174,6 +224,14 @@ impl Pc {
             if !matches!(event, Event::Peers(_)) {
                 return event;
             }
+        }
+    }
+
+    /// The next list of peers. Fails if there is another event before it.
+    pub async fn peers(&mut self) -> Vec<Peer> {
+        match within(self.events.recv()).await.unwrap() {
+            Event::Peers(peers) => peers,
+            event => panic!("{event:?}"),
         }
     }
 
@@ -236,6 +294,30 @@ impl Pc {
     }
 }
 
+fn nearby(id: PeerId, address: SocketAddr, door: Option<Door>) -> Nearby {
+    let peer = Peer {
+        id,
+        name: "other".into(),
+        addresses: vec![address],
+    };
+    Nearby {
+        peer,
+        listed: true,
+        door,
+    }
+}
+
+/// Two paired PCs that have just lost their connection; the wire between them stays cut.
+pub async fn parted() -> (Pc, Pc, Wire) {
+    let (mut a, mut b) = (Pc::start().await, Pc::start().await);
+    let wire = Wire::to(b.address).await;
+    a.pair_with(wire.address, &mut b).await;
+    wire.cut();
+    assert_eq!(a.next().await, Event::Reconnecting);
+    assert_eq!(b.next().await, Event::Reconnecting);
+    (a, b, wire)
+}
+
 pub async fn paired() -> (Pc, Pc) {
     let (mut a, mut b) = (Pc::start().await, Pc::start().await);
     a.pair_with(b.address, &mut b).await;
@@ -246,14 +328,29 @@ pub async fn paired() -> (Pc, Pc) {
 pub async fn paired_by_hand() -> (Arc<Identity>, Connection, Pc) {
     let mut pc = Pc::start().await;
     let identity = Identity::generate();
-    let connection = dial(&identity, pc.id, &[pc.address]).await.unwrap();
-    let (connection, _) = initiate(connection, identity.id).await.unwrap();
+    let connection = dial(&identity, pc.id, pc.address).await.ok().unwrap();
+    let (connection, _) = initiate(connection, identity.id).await.ok().unwrap();
     pc.code().await;
     pc.command(Command::ConfirmCode(true));
     connection.outbox.control(Message::Confirm);
     connection.trust();
     while !matches!(pc.next().await, Event::Connected(_)) {}
     (identity, connection, pc)
+}
+
+/// The PC that the test plays has lost the first connection and opens another.
+pub async fn reconnect_by_hand(identity: &Identity, pc: &Pc) -> Connection {
+    let mut connection = dial(identity, pc.id, pc.address).await.ok().unwrap();
+    connection.outbox.control(Message::Resume(1));
+    match within(connection.incoming.recv()).await {
+        Some(Message::Continue(2)) if pc.id < identity.id => {}
+        Some(Message::Resume(1)) if identity.id < pc.id => {
+            connection.outbox.control(Message::Continue(2));
+        }
+        message => panic!("{message:?}"),
+    }
+    connection.trust();
+    connection
 }
 
 /// A link that can fall silent, as if a cable were pulled, and stop after a number of bytes.

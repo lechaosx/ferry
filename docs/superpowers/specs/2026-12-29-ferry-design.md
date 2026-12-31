@@ -130,7 +130,8 @@ Ordinary USB ports cannot connect two PCs with a plain cable; USB means Thunderb
   itself instead of asking Avahi, because NixOS turns announcing through Avahi off by default. mDNS and
   Bluetooth announce the same random per-start identifier, so each PC is listed once.
 - Both PCs dial each other at the same time, so that a firewall which drops incoming connections takes the
-  other PC's attempt for the answer to its own.
+  other PC's attempt for the answer to its own. Each uses a new random port for this and announces it through
+  mDNS. Ferry's fixed port is dialled as well.
 - One **TLS over TCP** connection (rustls). It measured faster than QUIC with quinn, for less CPU time.
   When it is lost, Ferry redials all known addresses of the peer and continues from the last received byte.
 - The two PCs agree on a protocol version when they connect. If they have none in common, both users are told
@@ -146,7 +147,7 @@ Ordinary USB ports cannot connect two PCs with a plain cable; USB means Thunderb
 - Modification time and the executable bit are preserved. Symlinks and special files are skipped, and
   the user is told how many **(call)**.
 - A Nix flake with the package, and an optional NixOS module that loads the BBR kernel module and opens
-  Ferry's port.
+  Ferry's port and the one for mDNS.
   NetworkManager is required for links 2 and 3; without it, link 1 still works.
 
 ## Verification

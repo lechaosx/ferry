@@ -36,8 +36,13 @@ impl FromStr for PeerId {
 pub enum Message {
     /// Opens a connection for pairing.
     Commit([u8; 32]),
-    /// Opens a connection that replaces a lost one.
-    Resume,
+    /// Opens a connection that replaces the lost one of this number, on every PC that has lost it.
+    Resume(u64),
+    /// Answers `Resume`: this connection has been chosen and gets this number. Only the PC with the lower
+    /// id chooses, because the PCs may have opened several connections.
+    Continue(u64),
+    /// Opens a connection to a peer that may still wait for the lost one: that session has ended.
+    Ended,
     Nonce([u8; 32]),
     Reveal([u8; 32]),
     Confirm,
@@ -114,18 +119,37 @@ pub fn pairing_code(
     (number % 1_000_000) as u32
 }
 
-/// The first half of pairing, on the PC that dialled. Nothing if the other PC refuses.
-pub async fn initiate(mut connection: Connection, me: PeerId) -> Option<(Connection, u32)> {
+pub enum Failure {
+    Refused,
+    /// The connection has ended without a word. Another one may work.
+    Lost,
+}
+
+/// The first half of pairing, on the PC whose user has selected the other.
+pub async fn initiate(
+    mut connection: Connection,
+    me: PeerId,
+) -> Result<(Connection, u32), Failure> {
     let nonce = nonce();
     connection
         .outbox
         .control(Message::Commit(blake3::hash(&nonce).into()));
-    let Some(Message::Nonce(theirs)) = connection.incoming.recv().await else {
-        return None;
+    let theirs = loop {
+        match connection.incoming.recv().await {
+            Some(Message::Nonce(theirs)) => break theirs,
+            // Both users have selected the other PC, and both PCs decide the same way who has started.
+            Some(Message::Commit(commitment)) if connection.peer < me => {
+                return respond(connection, me, commitment).await;
+            }
+            // The others are about the last session, which has ended for this PC.
+            Some(Message::Commit(_) | Message::Resume(_) | Message::Ended) => {}
+            Some(_) => return Err(Failure::Refused),
+            None => return Err(Failure::Lost),
+        }
     };
     connection.outbox.control(Message::Reveal(nonce));
     let code = pairing_code(&me, &connection.peer, &nonce, &theirs);
-    Some((connection, code))
+    Ok((connection, code))
 }
 
 /// The counterpart of `initiate`.
@@ -133,18 +157,20 @@ pub async fn respond(
     mut connection: Connection,
     me: PeerId,
     commitment: [u8; 32],
-) -> Option<(Connection, u32)> {
+) -> Result<(Connection, u32), Failure> {
     let nonce = nonce();
     connection.outbox.control(Message::Nonce(nonce));
-    let Some(Message::Reveal(theirs)) = connection.incoming.recv().await else {
-        return None;
+    let theirs = match connection.incoming.recv().await {
+        Some(Message::Reveal(theirs)) => theirs,
+        Some(_) => return Err(Failure::Refused),
+        None => return Err(Failure::Lost),
     };
     // Without this check, the initiator could search for a nonce that gives a code of its choice.
     if blake3::hash(&theirs) != commitment {
-        return None;
+        return Err(Failure::Refused);
     }
     let code = pairing_code(&connection.peer, &me, &theirs, &nonce);
-    Some((connection, code))
+    Ok((connection, code))
 }
 
 fn nonce() -> [u8; 32] {
@@ -159,26 +185,25 @@ mod tests {
 
     use super::*;
     use crate::{
-        testing::listening,
-        transport::{Identity, dial},
+        testing::{dial, listening},
+        transport::Identity,
     };
 
     #[tokio::test]
     async fn both_sides_compute_the_same_code() {
-        let (them, address, mut arrivals) = listening().await;
+        let (them, address, mut opened) = listening().await;
         let me = Identity::generate();
-        let connection = dial(&me, them.id, &[address]).await.unwrap();
+        let connection = dial(&me, them.id, address).await.ok().unwrap();
         let initiating = tokio::spawn(initiate(connection, me.id));
 
-        let arrival = arrivals.recv().await.unwrap().unwrap();
-        let Message::Commit(commitment) = arrival.opening else {
-            panic!("{:?}", arrival.opening)
+        let mut responder = opened.recv().await.unwrap().unwrap();
+        let Some(Message::Commit(commitment)) = responder.incoming.recv().await else {
+            panic!()
         };
-        let (_responder, theirs) = respond(arrival.connection, them.id, commitment)
-            .await
-            .unwrap();
+        let responding = respond(responder, them.id, commitment).await;
 
-        let (_initiator, ours) = initiating.await.unwrap().unwrap();
+        let (_responder, theirs) = responding.ok().unwrap();
+        let (_initiator, ours) = initiating.await.unwrap().ok().unwrap();
         assert_eq!(ours, theirs);
     }
 
@@ -199,12 +224,11 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_commitment_closes_the_connection() {
-        let (them, address, mut arrivals) = listening().await;
+        let (them, address, mut opened) = listening().await;
         let me = Identity::generate();
-        let mut connection = dial(&me, them.id, &[address]).await.unwrap();
+        let mut connection = dial(&me, them.id, address).await.ok().unwrap();
         let committed = blake3::hash(&[1; 32]).into();
-        connection.outbox.control(Message::Commit(committed));
-        let responder = arrivals.recv().await.unwrap().unwrap().connection;
+        let responder = opened.recv().await.unwrap().unwrap();
         let responding = tokio::spawn(respond(responder, them.id, committed));
         assert!(matches!(
             connection.incoming.recv().await,
@@ -213,7 +237,7 @@ mod tests {
 
         connection.outbox.control(Message::Reveal([2; 32]));
 
-        assert!(responding.await.unwrap().is_none());
+        assert!(matches!(responding.await.unwrap(), Err(Failure::Refused)));
         assert!(connection.incoming.recv().await.is_none());
     }
 
